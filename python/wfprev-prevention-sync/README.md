@@ -1,0 +1,117 @@
+# WFPREV prevention layer load job
+
+`prevention_sync.py` loads the WFPREV (ReMi) prevention activity layer into the Wildfire SDE.
+The WFSS team runs it from Windows Task Scheduler. The WFPREV team maintains it.
+
+## What it does
+
+Each run replaces the whole layer:
+
+1. Checks the target feature class: all 20 attribute fields are present with compatible types, and the shape type is polygon.
+2. Gets a token for the WebADE service client `WFPREV-SPATIAL-JOB`.
+3. Fetches the whole layer from the WFPREV API: `GET <API>/spatial-export/changes?since=1970-01-01T00:00:00Z`, page by page.
+4. Runs two safety checks:
+   - **Empty result:** if the API returns no features, the run stops.
+   - **Large drop:** if the number of features for the current fiscal year (or later) would fall below half of what the target holds now, the run stops.
+
+   Either way the target is left alone and an email is sent. Earlier fiscal years are ignored by the second check, so the April 1 rollover doesn't trip it.
+5. In **one edit session**, deletes every feature and inserts the new ones, projected from WGS 84 (EPSG:4326) to the target's spatial reference (BC Albers, EPSG:3005).
+   If anything fails, the edit session is discarded and the layer stays as it was.
+
+**The layer** holds In Progress (`ACTIVE`) and `COMPLETED` activities in the current or a future fiscal year.
+It comes from the WFPREV view `wfprev.project_activity_svw`.
+The fiscal year changes at 00:00 UTC on April 1, and the first run after that drops the previous fiscal year.
+
+**Field mapping:** field names match the view's columns. The script converts some values:
+- GUIDs are written as `{UPPER-CASE}`.
+- `OUTSTANDING_OBLIGATIONS_IND` is written as 1 or 0.
+- Dates are written as the date at midnight, with no time zone conversion.
+- Text longer than the target field is cut to fit, and a warning is logged.
+
+## Requirements
+
+- **Python:** ArcMap's Python 2.7 with `arcpy`, the same Python as the other Wildfire GIS jobs (e.g. `C:\Python27\ArcGIS10.x\python.exe`). The script uses only the standard library.
+- **Network:** outbound HTTPS from the job host to the WFPREV API and the WebADE token endpoint for the environment. `PROXY_URL` is in the configuration if a proxy is needed.
+
+  | Environment | API | Token endpoint |
+  |---|---|---|
+  | INT | `https://remiplanner-int.nrs.gov.bc.ca/wfprev-api` | `https://wfappsi.nrs.gov.bc.ca/pub/oauth2/v1/oauth/token` |
+  | TST | `https://remiplanner-tst.nrs.gov.bc.ca/wfprev-api` | `https://wfappst.nrs.gov.bc.ca/pub/oauth2/v1/oauth/token` |
+  | PRD | `https://remiplanner.nrs.gov.bc.ca/wfprev-api` | `https://wfapps.nrs.gov.bc.ca/pub/oauth2/v1/oauth/token` |
+
+- **Secret:** the client secret for `WFPREV-SPATIAL-JOB` in that environment, from the WFPREV team.
+- **SDE access:** an `.sde` connection file whose user can delete and insert in the target feature class.
+
+## Setup
+
+1. **Copy the script.** Copy `prevention_sync.py` to the job host, for example `E:\Scripts\PreventionSync\`.
+2. **Choose the environment.** Edit the CONFIGURATION block at the top: uncomment the environment's block (INT, TST or PRD), make sure the others are commented out, and set `SDE_FEATURE_CLASS` to the feature class path through your `.sde` connection.
+3. **Review the shared settings** below the environment blocks: `EMAIL_TO`, `LOG_DIR`, `PROXY_URL`, and `GEOGRAPHIC_TRANSFORMATION` (default `NAD_1983_To_WGS_1984_1`).
+4. **Set the client secret** as an environment variable for the Windows account that runs the task:
+
+   ```
+   setx WFPREV_SPATIAL_JOB_CLIENT_SECRET "<secret>"
+   ```
+
+   Run this as that account. Use `setx /M` only if a machine-wide variable is acceptable on this host. A scheduled task may not see a new or changed variable until the account logs on again or the host restarts.
+   The script never logs the secret.
+
+## First run, in this order
+
+Run each command from a command prompt as the task account, from the script's folder:
+
+| Step | Command | What it proves |
+|---|---|---|
+| 1 | `python prevention_sync.py --dry-run` | Network, proxy and the secret work, and the API returns data. Writes `prevention_sync_dry_run.geojson` (EPSG:4326) for a look in ArcMap or QGIS. Doesn't touch SDE |
+| 2 | `python prevention_sync.py --check` | The target opens, the fields and types match, versioned or not, the feature counts, and a sample point projected with the chosen transformation. Writes nothing |
+| 3 | `python prevention_sync.py --target <scratch.gdb>\<fc>` | A full load into a scratch copy of the feature class (same schema, e.g. from an XML workspace document) |
+| 4 | `python prevention_sync.py` | The real load into SDE |
+
+## Task Scheduler
+
+- **Program:** ArcMap's `python.exe`, e.g. `C:\Python27\ArcGIS10.x\python.exe`.
+- **Arguments:** `prevention_sync.py`. **Start in:** the script's folder.
+- **Account:** the account that has the environment variable and the `.sde` connection. Run whether the user is logged on or not.
+- **Trigger:** every 15 minutes.
+- **Settings:** "If the task is already running: Do not start a new instance". Stop the task if it runs longer than 1 hour.
+
+## Exit codes, logs and emails
+
+| Exit code | Meaning | What to do |
+|---|---|---|
+| 0 | OK | nothing |
+| 1 | The run failed: API, network or safety check. **The layer is unchanged** | read the email or log. A temporary API problem clears on the next run |
+| 2 | Configuration or schema problem: the secret is missing, a placeholder is still in the config, or the target doesn't match | fix the configuration or the target, then run `--check` |
+
+- **Summary line:** every run ends with a line like
+  `SUMMARY result=OK env=PRD mode=load pages=2 projects=180 features=420 skipped=0 newest_last_updated=… truncated=0 deleted=418 inserted=420 duration=21.4s`.
+  - `skipped` counts activities the script couldn't convert. Each one is logged with its GUID.
+  - `newest_last_updated` is the time of the most recent WFPREV edit. If it stops moving for days, check the job and the API.
+- **Logs:** console output appears in the Task Scheduler history. Set `LOG_DIR` to also keep one file per run. Files older than 30 days are deleted.
+- **Emails:** load runs that fail email `EMAIL_TO`. `--dry-run` and `--check` don't send email.
+
+## Common tasks
+
+- **Load even though a safety check stopped it:** if you know the drop is real, for example after bulk deletes in ReMi, run `python prevention_sync.py --force`.
+- **Pause the job:** disable the scheduled task. The layer keeps its last load.
+- **Rotate the secret:** the WFPREV team issues the new secret. Update the environment variable for the task account, then run `--dry-run`.
+- **Change the datum transformation:** edit `GEOGRAPHIC_TRANSFORMATION`. The next run reloads every feature with it.
+- **Move to another environment:** switch the uncommented block at the top, then repeat "First run".
+
+## Contacts
+
+The script, the WFPREV API, and API or token errors (HTTP 401/403/5xx in the log): the WFPREV team. The task, the host and SDE: the WFSS team.
+
+## For developers
+
+- **Tests:** unit tests use `unittest` on Python 2.7 and a fake `arcpy` (`tests/fake_arcpy.py`), so they don't need ArcGIS:
+
+  ```bash
+  docker run --rm -v "$PWD:/w" -w /w/tests python:2.7 python -m unittest discover -s . -p "test_*.py"
+  ```
+
+  On Git Bash, prefix the command with `MSYS_NO_PATHCONV=1` and use `$(pwd -W)`.
+- **Against the local WFPREV stack:** uncomment the LOCAL block, set `WFPREV_ACCESS_TOKEN=mock_token`, and run `--dry-run`.
+  Re-run the change-log backfill (`db/scripts/01_05_00/01/dml/…backfill.sql`) first. The local seed restore skips it, so most projects would be missing from the export.
+- **arcpy:** only `run_load` and `run_check` use it. Everything they call is in the fake, which also enforces edit-session rules, so a change that needs a new arcpy call needs the fake updated too.
+- **Releases:** releases are tagged `prevention-sync-vX.Y.Z`. Bump `SCRIPT_VERSION` with each one.

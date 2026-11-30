@@ -1,0 +1,29 @@
+name: Prevention sync script tests
+
+# Unit tests for python/wfprev-prevention-sync, on Python 2.7 (ArcMap's Python,
+# which runs the job). setup-python no longer offers 2.7, so the tests run in
+# the python:2.7 image. They use a fake arcpy and need no ArcGIS.
+on:
+  pull_request:
+    paths:
+      - "python/wfprev-prevention-sync/**"
+      - ".github/workflows/python-prevention-sync.yml"
+  push:
+    branches:
+      - "release/**"
+    paths:
+      - "python/wfprev-prevention-sync/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Unit tests (Python 2.7)
+        run: |
+          docker run --rm -v "$PWD/python/wfprev-prevention-sync:/w" -w /w/tests python:2.7 \
+            python -m unittest discover -s . -p "test_*.py" -v
