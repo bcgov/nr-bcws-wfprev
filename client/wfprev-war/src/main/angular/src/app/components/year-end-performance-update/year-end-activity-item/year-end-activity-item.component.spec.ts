@@ -278,6 +278,41 @@ describe('YearEndActivityItemComponent', () => {
     });
   });
 
+  describe('isMissingInfo - PLANNED status', () => {
+    beforeEach(() => {
+      component.activity = {
+        ...component.activity,
+        activityStatusCode: { activityStatusCode: 'PLANNED' },
+        reportedSpendAmount: 1000,
+        completedAreaHa: 10,
+        activityStartDate: '2026-01-01T00:00:00.000Z',
+        activityEndDate: '2026-01-10T00:00:00.000Z',
+        isCarryForwardInd: false,
+        outstandingObligationsInd: false,
+        isResultsReportableInd: false
+      };
+      component.ngOnChanges({
+        activity: new SimpleChange(null, component.activity, true)
+      });
+      fixture.detectChanges();
+    });
+
+    it('should not set isMissingInfo when all required fields are present', () => {
+      expect(component.form.get('isMissingInfo')?.value).toBeFalse();
+    });
+
+    it('should apply the full field check, like In Progress and Completed', () => {
+      component.form.get('reportedSpendAmount')?.setValue(null);
+      expect(component.form.get('isMissingInfo')?.value).toBeTrue();
+    });
+
+    it('should set isMissingInfo when reportedSpendAmount is 0 and finalOutcomeComments is blank', () => {
+      component.form.get('reportedSpendAmount')?.setValue(0);
+      component.form.get('finalOutcomeComments')?.setValue('');
+      expect(component.form.get('isMissingInfo')?.value).toBeTrue();
+    });
+  });
+
   describe('isMissingInfo - DEFERRED status', () => {
     beforeEach(() => {
       component.activity = {

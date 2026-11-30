@@ -878,6 +878,28 @@ describe('ActivitiesComponent', () => {
     expect(component.activityForms[0].get('activityStatusCode')?.value).toBe('ACTIVE');
   });
 
+  it('should default a new activity to PLANNED', () => {
+    const form = component.createActivityForm();
+    expect(form.get('activityStatusCode')?.value).toBe('PLANNED');
+  });
+
+  it('should keep the existing status when editing an activity', () => {
+    const form = component.createActivityForm({ activityStatusCode: { activityStatusCode: 'DEFERRED' } });
+    expect(form.get('activityStatusCode')?.value).toBe('DEFERRED');
+  });
+
+  it('should toggle a PLANNED activity to COMPLETED and back to ACTIVE', () => {
+    const form = component.createActivityForm();
+    component.activityForms.push(form);
+    component.activityViews = [{ form, isDirty: false } as any];
+
+    component.toggleActivityStatus(0);
+    expect(form.get('activityStatusCode')?.value).toBe('COMPLETED');
+
+    component.toggleActivityStatus(0);
+    expect(form.get('activityStatusCode')?.value).toBe('ACTIVE');
+  });
+
   it('should update technique and method options on base change', () => {
     const form = component.createActivityForm({});
     component.activityForms.push(form);

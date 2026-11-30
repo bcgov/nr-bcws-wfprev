@@ -8,7 +8,7 @@ body:
     {
       "projectPlanFiscalGuid": "{{projectPlanFiscalGuid}}",
       "activityStatusCode": {
-        "activityStatusCode": "ACTIVE"
+        "activityStatusCode": "PLANNED"
       },
       "silvicultureBaseGuid": "aa0a073b-f729-4b3b-9128-810010662772",
       "silvicultureTechniqueGuid": "6be605c1-1b9e-4205-b843-92ad662d5176",

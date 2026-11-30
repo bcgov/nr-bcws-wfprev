@@ -100,21 +100,21 @@ export const Cancelled: Story = {
   },
 };
 
-export const SubstantiallyComplete: Story = {
+export const Planned: Story = {
   args: {
     fiscalGuid: 'fiscal-guid-123',
     activity: {
       data: {
         activityGuid: 'act-guid-5',
         activityName: 'Road Deactivation',
-        activityStatusCode: { activityStatusCode: 'SUBS_COMPL' },
-        isResultsReportableInd: true,
-        completedAreaHa: 38,
-        reportedSpendAmount: 22000,
-        finalOutcomeComments: 'Substantially complete. Minor deficiencies to be addressed.',
-        outstandingObligationsInd: true,
+        activityStatusCode: { activityStatusCode: 'PLANNED' },
+        isResultsReportableInd: false,
+        completedAreaHa: 0,
+        reportedSpendAmount: 0,
+        finalOutcomeComments: 'Work not started this fiscal.',
+        outstandingObligationsInd: false,
         isCarryForwardInd: false,
-        activityComment: 'Outstanding obligations relate to final inspection sign-off.',
+        activityComment: '',
       },
       isExpanded: false,
     } as any,

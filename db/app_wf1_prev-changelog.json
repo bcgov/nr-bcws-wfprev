@@ -2628,6 +2628,26 @@
         "rollback": [
         ]
       }
+    },
+    {
+      "changeSet": {
+        "id": "01_05_00_03",
+        "author": "sparmar",
+        "tagDatabase": {
+          "tag": "version_01_05_00_03"
+        },
+        "changes": [
+          {
+            "sqlFile": {
+              "dbms": "postgresql",
+              "endDelimiter": ";",
+              "path": "scripts/01_05_00/03/dml/app_wf1_prev.dml.activity_status_planned_wfprev-1241.sql"
+            }
+          }
+        ],
+        "rollback": [
+        ]
+      }
     }
   ]
 }

@@ -243,7 +243,7 @@ export class YearEndActivityItemComponent implements OnChanges {
   isActivityMissingInfo(activity: any) {
     const code = activity?.activityStatusCode?.activityStatusCode ?? activity?.activityStatusCode;
     if (!code) return true;
-    if ([ActivityStatus.InProgress, ActivityStatus.SubstantiallyComplete, ActivityStatus.Completed].includes(code)) {
+    if ([ActivityStatus.Planned, ActivityStatus.InProgress, ActivityStatus.Completed].includes(code)) {
       return this.isActivityMissingInformation(activity);
     } else if (code === ActivityStatus.Deferred) {
       return this.isDeferredActivityMissingInfo(activity);
@@ -253,7 +253,7 @@ export class YearEndActivityItemComponent implements OnChanges {
     return false;
   }
 
-  // Validates required fields for InProgress, SubstantiallyComplete, and Completed activities.
+  // Validates required fields for Planned, InProgress, and Completed activities.
   // All fields are required. Additionally:
   // - If reportedSpendAmount is $0, finalOutcomeComments must be provided to explain why.
   // - If isResultsReportableInd is true, a spatial file must be uploaded.

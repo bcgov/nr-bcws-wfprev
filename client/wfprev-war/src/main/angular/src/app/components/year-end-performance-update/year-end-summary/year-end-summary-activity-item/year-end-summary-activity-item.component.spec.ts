@@ -111,9 +111,14 @@ describe('YearEndSummaryActivityItemComponent', () => {
       expect(component.statusBadgeType).toBe('status-complete');
     });
 
-    it('should return substantially-complete for SUBS_COMPL', () => {
+    it('should return null for PLANNED', () => {
+      component.activity = mockActivity({ activityStatusCode: { activityStatusCode: 'PLANNED' } });
+      expect(component.statusBadgeType).toBeNull();
+    });
+
+    it('should return null for the retired SUBS_COMPL code', () => {
       component.activity = mockActivity({ activityStatusCode: { activityStatusCode: 'SUBS_COMPL' } });
-      expect(component.statusBadgeType).toBe('substantially-complete');
+      expect(component.statusBadgeType).toBeNull();
     });
 
     it('should return null for unknown status code', () => {
