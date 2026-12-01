@@ -1,18 +1,17 @@
 import { LayerSettings } from "src/app/components/models";
+import { FuelTypeLayerConfig as FuelTypeItemLayerConfig } from "./fuel-type/fuel-type.config";
 
 export function FuelTypeLayerConfig(ls: LayerSettings) {
+  const items = [
+    FuelTypeItemLayerConfig(ls),
+  ];
   return {
-    serviceUrl: `${ls.openmaps}/geo/pub/WHSE_LAND_AND_NATURAL_RESOURCE.PROT_FUEL_TYPE_SP/ows`,
-    id: "fuel-type",
+    id: "fuel-types",
+    type: "folder",
     title: "Fuel Type",
-    visible: true,
-    type: "wms",
-    isQueryable: true,
-    version: "1.1.1",
-    transparent: true,
-    layerName: "pub:WHSE_LAND_AND_NATURAL_RESOURCE.PROT_FUEL_TYPE_SP",
-    geometryAttribute: "SHAPE",
-    minScale: 50000
-  }
-
+    isVisible: false,
+    isExpanded: false,
+    items,
+    layers: items,
+  };
 }
