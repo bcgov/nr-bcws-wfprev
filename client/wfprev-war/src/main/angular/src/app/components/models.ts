@@ -529,19 +529,19 @@ export enum UpdateGeneralStatus {
 }
 
 export enum ActivityStatus {
+  Planned = "PLANNED",
   InProgress = "ACTIVE",
   Completed = "COMPLETED",
   Cancelled = "CANCELLED",
-  Deferred = "DEFERRED",
-  SubstantiallyComplete = "SUBS_COMPL"
+  Deferred = "DEFERRED"
 }
 
 export const ActivityStatusOptions: { value: ActivityStatus; label: string }[] = [
+  { value: ActivityStatus.Planned, label: 'Planned' },
   { value: ActivityStatus.InProgress, label: 'In Progress' },
   { value: ActivityStatus.Completed, label: 'Completed' },
   { value: ActivityStatus.Cancelled, label: 'Cancelled' },
-  { value: ActivityStatus.Deferred, label: 'Deferred' },
-  { value: ActivityStatus.SubstantiallyComplete, label: 'Substantially Complete' }
+  { value: ActivityStatus.Deferred, label: 'Deferred' }
 ];
 
 export enum ReportingPeriod {

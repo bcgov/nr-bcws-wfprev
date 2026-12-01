@@ -85,6 +85,13 @@ describe('FiscalActivityItemComponent', () => {
     expect(component).toBeTruthy();
   });
 
+  it('should list activity statuses as Planned, In Progress, Completed, Cancelled, Deferred', () => {
+    expect(component.statusOptions.map(o => o.label))
+      .toEqual(['Planned', 'In Progress', 'Completed', 'Cancelled', 'Deferred']);
+    expect(component.statusOptions.map(o => o.value))
+      .toEqual(['PLANNED', 'ACTIVE', 'COMPLETED', 'CANCELLED', 'DEFERRED'] as any);
+  });
+
   it('should return form control using getControl()', () => {
     fixture.detectChanges();
     const ctrl = component.getControl('activityName');

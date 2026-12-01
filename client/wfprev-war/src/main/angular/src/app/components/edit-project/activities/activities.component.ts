@@ -16,7 +16,7 @@ import moment from 'moment';
 import { finalize, forkJoin, map, Observable, Subscription, take, tap } from 'rxjs';
 import { ConfirmationDialogComponent } from 'src/app/components/confirmation-dialog/confirmation-dialog.component';
 import { ProjectFilesComponent } from 'src/app/components/edit-project/project-details/project-files/project-files.component';
-import { ActivityModel, FiscalActivityViewModel } from 'src/app/components/models';
+import { ActivityModel, ActivityStatus, FiscalActivityViewModel } from 'src/app/components/models';
 import { IconButtonComponent } from 'src/app/components/shared/icon-button/icon-button.component';
 import { CodeTableServices } from 'src/app/services/code-table-services';
 import { ProjectService } from 'src/app/services/project-services';
@@ -315,7 +315,7 @@ export class ActivitiesComponent implements OnChanges, OnDestroy, CanComponentDe
     const form = this.fb.group({
       activityGuid: [activity?.activityGuid || ''],
       projectPlanFiscalGuid: [activity?.projectPlanFiscalGuid || ''],
-      activityStatusCode: [activity?.activityStatusCode?.activityStatusCode || 'ACTIVE'],
+      activityStatusCode: [activity?.activityStatusCode?.activityStatusCode || ActivityStatus.Planned],
       silvicultureBaseGuid: [activity?.silvicultureBaseGuid || ''],
       silvicultureTechniqueGuid: [activity?.silvicultureTechniqueGuid || { value: '', disabled: true }],
       silvicultureMethodGuid: [activity?.silvicultureMethodGuid || { value: '', disabled: true }],
@@ -631,7 +631,7 @@ export class ActivitiesComponent implements OnChanges, OnDestroy, CanComponentDe
   toggleActivityStatus(view: any) {
     view = typeof view === 'number' ? this.activityViews[view] : view;
     const currentStatus = view?.form?.value?.activityStatusCode;
-    const newStatus = currentStatus === 'COMPLETED' ? 'ACTIVE' : 'COMPLETED';
+    const newStatus = currentStatus === ActivityStatus.Completed ? ActivityStatus.InProgress : ActivityStatus.Completed;
 
     view.form.patchValue({
       activityStatusCode: newStatus
@@ -934,7 +934,7 @@ export class ActivitiesComponent implements OnChanges, OnDestroy, CanComponentDe
     // The activity is marked as Complete
 
     // We dont have permissions and performance implemneted yet. Check single condition that prevent deletion
-    return activity.activityStatusCode?.activityStatusCode !== 'COMPLETED';
+    return activity.activityStatusCode?.activityStatusCode !== ActivityStatus.Completed;
   }
 
   getDeleteIcon(view: any): string {
