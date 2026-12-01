@@ -18,9 +18,9 @@ Each run replaces the whole layer:
 5. In **one edit session**, deletes every feature and inserts the new ones, projected from WGS 84 (EPSG:4326) to the target's spatial reference (BC Albers, EPSG:3005).
    If anything fails, the edit session is discarded and the layer stays as it was.
 
-**The layer** holds In Progress (`ACTIVE`) and `COMPLETED` activities in the current or a future fiscal year.
+**The layer** holds In Progress (`ACTIVE`) activities in the current or a future fiscal year, and `COMPLETED` activities from any fiscal year.
 It comes from the WFPREV view `wfprev.project_activity_svw`.
-The fiscal year changes at 00:00 UTC on April 1, and the first run after that drops the previous fiscal year.
+The fiscal year changes at 00:00 UTC on April 1. The first run after that drops the previous fiscal year's In Progress activities; completed ones stay.
 
 **Field mapping:** field names match the view's columns. The script converts some values:
 - GUIDs are written as `{UPPER-CASE}`.

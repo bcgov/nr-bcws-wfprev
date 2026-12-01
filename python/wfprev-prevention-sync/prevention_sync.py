@@ -15,8 +15,8 @@
 #      reference. Any error discards the edit session, so the layer is either
 #      fully replaced or left as it was.
 #
-# The layer holds ACTIVE and COMPLETED activities in the current or a future
-# fiscal year (WFPREV view wfprev.project_activity_svw).
+# The layer holds ACTIVE activities in the current or a future fiscal year and
+# COMPLETED activities from any fiscal year (WFPREV view wfprev.project_activity_svw).
 #
 # Runs on ArcMap's Python 2.7 (arcpy). Standard library only.
 #
