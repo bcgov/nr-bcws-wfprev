@@ -25,7 +25,7 @@
 # Usage:
 #   python prevention_sync.py               load the target (the scheduled run)
 #   python prevention_sync.py --dry-run     fetch from the API only, write GeoJSON
-#   python prevention_sync.py --check       check the target and arcpy, write nothing
+#   python prevention_sync.py --check       check the target, projection and staging; target untouched
 #   python prevention_sync.py --target X    load feature class X instead (e.g. a file GDB)
 #   python prevention_sync.py --force       load even if a safety check fails
 #
@@ -106,9 +106,10 @@ SMTP_HOST = "apps.smtp.gov.bc.ca"
 EMAIL_FROM = "HPRARC@gov.bc.ca"
 EMAIL_TO = "BCWILDFIREGEO@gov.bc.ca"   # comma-separated for several
 
-# Folder for the staging file geodatabase (prevention_sync_<timestamp>.gdb).
-# It is deleted after a successful run; leftovers are deleted at the start of the
-# next run. None = the temp folder of the account running the job.
+# Folder for the staging file geodatabases (prevention_sync_<timestamp>_<id>.gdb).
+# They are deleted after each successful load. After a failed load they are kept,
+# so the last staged data can be appended by hand. None = the temp folder of the
+# account running the job.
 TEMP_DIR = None                    # e.g. "E:\\Temp\\PreventionSync"
 
 # Log files. None = log to the console only (wherever the scheduler keeps job output).
@@ -200,7 +201,16 @@ ALLOWED_FIELD_TYPES = {
 }
 
 GEOMETRY_KEY = "_geometry"
+SOURCE_WKID = 4326
 EXPECTED_WKID = 3005
+
+# --check projects this point near Victoria and compares it with where it must
+# land in BC Albers (EPSG:3005; computed with pyproj). The datum transformations
+# between WGS 84 and NAD83 move it by a metre or two; a missing or wrong
+# projection moves it by kilometres.
+SAMPLE_LON_LAT = (-123.37, 48.42)
+SAMPLE_EXPECTED_3005 = (1195036.4, 381868.5)
+SAMPLE_TOLERANCE_METRES = 100.0
 
 
 # ---------------------------------------------------------------------------
@@ -736,6 +746,12 @@ def count_rows(arcpy, path):
 
 def to_target_geometry(arcpy, esri_json, spatial_reference, transformation):
     geometry = arcpy.AsShape(esri_json, True)
+    source_wkid = getattr(getattr(geometry, "spatialReference", None), "factoryCode", None)
+    if source_wkid != SOURCE_WKID:
+        # Without it, projectAs can return the coordinates unchanged, and longitude
+        # and latitude would be loaded as if they were BC Albers metres.
+        raise SyncError("arcpy.AsShape did not keep the WGS 84 spatial reference (WKID %d) of the "
+                        "API geometry (got %s); nothing was projected or loaded" % (SOURCE_WKID, source_wkid))
     if transformation:
         return geometry.projectAs(spatial_reference, transformation)
     return geometry.projectAs(spatial_reference)
@@ -745,18 +761,24 @@ STAGING_PREFIX = "prevention_sync_"
 STAGING_FC = "staging"
 
 
-def delete_old_staging(arcpy, temp_dir):
-    """Deletes staging geodatabases left by earlier runs (a run cannot always
-    delete its own while arcpy still holds a lock on it)."""
+def delete_gdb(arcpy, path):
+    """arcpy can hold a lock on a geodatabase the run just wrote; a staging
+    geodatabase that can't be deleted now goes after the next successful load."""
+    try:
+        arcpy.Delete_management(path)
+    except Exception as e:
+        LOG.info("Staging geodatabase %s will be deleted after the next successful load (%s)", path, e)
+
+
+def delete_staging(arcpy, temp_dir):
+    """Deletes every staging geodatabase in temp_dir. Called only after a
+    successful load, so the staging data kept after a failed Append survives
+    until the layer has been reloaded."""
     if not os.path.isdir(temp_dir):
         return
     for name in sorted(os.listdir(temp_dir)):
         if name.startswith(STAGING_PREFIX) and name.endswith(".gdb"):
-            path = os.path.join(temp_dir, name)
-            try:
-                arcpy.Delete_management(path)
-            except Exception as e:
-                LOG.warning("Could not delete old staging geodatabase %s: %s", path, e)
+            delete_gdb(arcpy, os.path.join(temp_dir, name))
 
 
 def build_staging(arcpy, info, rows, temp_dir, transformation):
@@ -765,7 +787,8 @@ def build_staging(arcpy, info, rows, temp_dir, transformation):
     geometry fail here, before the target is touched. Returns (gdb, staging)."""
     if not os.path.isdir(temp_dir):
         os.makedirs(temp_dir)
-    gdb_name = "%s%s.gdb" % (STAGING_PREFIX, time.strftime("%Y%m%d_%H%M%S"))
+    # Unique even within a second: earlier staging can still be there (see delete_staging).
+    gdb_name = "%s%s_%s.gdb" % (STAGING_PREFIX, time.strftime("%Y%m%d_%H%M%S"), uuid.uuid4().hex[:6])
     gdb = os.path.join(temp_dir, gdb_name)
     arcpy.CreateFileGDB_management(temp_dir, gdb_name)
     arcpy.CreateFeatureclass_management(gdb, STAGING_FC, "POLYGON", info.path, "DISABLED", "DISABLED",
@@ -844,7 +867,6 @@ def run_load(cfg, summary, force=False, http=None, arcpy=None, now_utc=None):
 
     info = describe_target(arcpy, cfg.target)
     LOG.info("Target %s", info.path)
-    delete_old_staging(arcpy, cfg.temp_dir)
 
     rows = fetch_rows(cfg, http, summary)
     truncated = apply_text_lengths(rows, info.field_lengths)
@@ -868,10 +890,7 @@ def run_load(cfg, summary, force=False, http=None, arcpy=None, now_utc=None):
                         "The staging data is kept at %s" % (e, staging))
     summary.set(("deleted", existing), ("inserted", loaded))
     LOG.info("Deleted %d and inserted %d feature(s)", existing, loaded)
-    try:
-        arcpy.Delete_management(gdb)
-    except Exception as e:
-        LOG.info("Staging geodatabase %s will be deleted on the next run (%s)", gdb, e)
+    delete_staging(arcpy, cfg.temp_dir)
 
 
 def run_dry_run(cfg, summary, output_path, http=None):
@@ -918,17 +937,59 @@ def run_check(cfg, summary, arcpy=None, now_utc=None):
     LOG.info("Spatial reference: %s (%s)", getattr(info.spatial_reference, "name", "?"),
              getattr(info.spatial_reference, "factoryCode", "?"))
     LOG.info("Features: %d total, %d for fiscal year %d onward", total, current, fiscal_year)
-    if not os.path.isdir(cfg.temp_dir):
-        os.makedirs(cfg.temp_dir)
-    probe = tempfile.NamedTemporaryFile(dir=cfg.temp_dir, prefix=STAGING_PREFIX + "check_")
-    probe.close()
-    LOG.info("Staging folder %s is writable", cfg.temp_dir)
-    sample = geojson_to_esri_json({"type": "Polygon", "coordinates": [[
-        [-123.37, 48.42], [-123.36, 48.42], [-123.36, 48.43], [-123.37, 48.43], [-123.37, 48.42]]]})
-    projected = to_target_geometry(arcpy, sample, info.spatial_reference, cfg.transformation)
-    point = projected.firstPoint
-    LOG.info("Sample point (-123.37, 48.42) projected with %s: (%.2f, %.2f)", cfg.transformation, point.X, point.Y)
+
+    sample = sample_rows(fiscal_year)
+    check_projection(arcpy, info, sample[0][GEOMETRY_KEY], cfg.transformation)
+
+    # The same staging steps as a load, with one sample feature; the target is not touched.
+    apply_text_lengths(sample, info.field_lengths)
+    gdb, staging = build_staging(arcpy, info, sample, cfg.temp_dir, cfg.transformation)
+    LOG.info("Staging works: created %s from the target's schema and wrote 1 sample feature", staging)
+    delete_gdb(arcpy, gdb)
     summary.set(("features", total))
+
+
+def sample_rows(fiscal_year):
+    """One feature with a value in every field (the target's fields may not
+    allow nulls) and a small square whose first point is SAMPLE_LON_LAT."""
+    lon, lat = SAMPLE_LON_LAT
+    activity = {
+        "projectPlanFiscalGuid": "00000000-0000-4000-8000-000000000002", "fiscalYear": fiscal_year,
+        "projectFiscalName": "CHECK", "activityGuid": "00000000-0000-4000-8000-000000000003",
+        "activityName": "CHECK", "activityStatusCode": "ACTIVE", "activityStatusDesc": "CHECK",
+        "activityStartDate": "%d-04-01T00:00:00.000Z" % fiscal_year,
+        "activityEndDate": "%d-03-31T00:00:00.000Z" % (fiscal_year + 1),
+        "completedAreaHa": 0.0, "outstandingObligationsInd": False,
+        "geometry": {"type": "Polygon", "coordinates": [[
+            [lon, lat], [lon + 0.01, lat], [lon + 0.01, lat + 0.01], [lon, lat + 0.01], [lon, lat]]]},
+    }
+    project = {
+        "projectGuid": "00000000-0000-4000-8000-000000000001", "projectNumber": 0,
+        "projectTypeCode": "CHECK", "projectTypeDesc": "CHECK",
+        "primaryObjectiveTypeCode": "CHECK", "primaryObjectiveTypeDesc": "CHECK",
+        "secondaryObjectiveTypeCode": "CHECK", "secondaryObjectiveTypeDesc": "CHECK",
+        "resultsProjectCode": "CHECK", "activities": [activity],
+    }
+    rows, _skipped = build_rows([project])
+    return rows
+
+
+def check_projection(arcpy, info, esri_json, transformation):
+    """Projects the sample and, for an EPSG:3005 target, fails unless its first
+    point lands where SAMPLE_LON_LAT belongs."""
+    point = to_target_geometry(arcpy, esri_json, info.spatial_reference, transformation).firstPoint
+    LOG.info("Sample point %s projected with %s: (%.1f, %.1f)", SAMPLE_LON_LAT, transformation, point.X, point.Y)
+    if getattr(info.spatial_reference, "factoryCode", None) != EXPECTED_WKID:
+        LOG.warning("The target is not EPSG:%d, so the projected sample point can't be checked", EXPECTED_WKID)
+        return
+    expected_x, expected_y = SAMPLE_EXPECTED_3005
+    distance = ((point.X - expected_x) ** 2 + (point.Y - expected_y) ** 2) ** 0.5
+    if distance > SAMPLE_TOLERANCE_METRES:
+        raise SyncError("the sample point %s projected to (%.1f, %.1f), %.0f m from where it belongs in "
+                        "EPSG:%d (%.1f, %.1f). Check GEOGRAPHIC_TRANSFORMATION and arcpy's projection "
+                        "before loading" % (SAMPLE_LON_LAT, point.X, point.Y, distance, EXPECTED_WKID,
+                                            expected_x, expected_y))
+    LOG.info("Projection OK: %.1f m from the expected position", distance)
 
 
 # ---------------------------------------------------------------------------
@@ -1006,7 +1067,7 @@ def parse_args(argv):
     mode.add_argument("--dry-run", action="store_true",
                       help="fetch from the API and write GeoJSON; does not need arcpy and loads nothing")
     mode.add_argument("--check", action="store_true",
-                      help="check the target, arcpy and the projection; writes nothing")
+                      help="check the target, the projection and staging; writes nothing to the target")
     parser.add_argument("--target", help="feature class to use instead of SDE_FEATURE_CLASS (e.g. a file GDB)")
     parser.add_argument("--force", action="store_true", help="load even if a safety check fails")
     parser.add_argument("--output", default="prevention_sync_dry_run.geojson",
@@ -1038,7 +1099,11 @@ def main(argv=None):
         else:
             LOG.exception("Unexpected error")
         LOG.error(summary.line("FAILED"))
-        if mode == "load" and cfg is not None:
+        if mode == "load":
+            if cfg is None:
+                # load_config failed (e.g. the secret's environment variable is missing for
+                # the job's account); the email settings don't depend on what it checks.
+                cfg = Config(ENV_NAME, API_BASE_URL, TOKEN_URL, SDE_FEATURE_CLASS)
             body = "%s\n\n%s\n\nHost: %s\nLog: %s\n" % (e, summary.line("FAILED"), socket.gethostname(),
                                                         log_path or "console only (LOG_DIR not set)")
             subject = "WFPREV prevention layer load FAILED (%s)" % ENV_NAME

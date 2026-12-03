@@ -7,8 +7,9 @@ import shutil
 import tempfile
 import unittest
 
+import fake_arcpy
 import helpers
-from fake_arcpy import FakeArcpy, FakeField, default_fields
+from fake_arcpy import FakeArcpy, FakeField, bc_albers, default_fields
 from helpers import FakeResponse, http_client, ps
 
 NOW = datetime.datetime(2026, 11, 30, 12, 0)
@@ -149,14 +150,39 @@ class RunLoadTest(TempDirTestCase):
         arcpy = FakeArcpy(append_drops=1)
         self.assertRaises(ps.LoadError, self.run_load, arcpy, [helpers.project([helpers.activity()] * 3)])
 
-    def test_staging_left_by_an_earlier_run_is_deleted_first(self):
-        old = os.path.join(self.tmp, ps.STAGING_PREFIX + "20260101_000000.gdb")
+    def test_staging_left_by_an_earlier_run_is_deleted_after_a_successful_load(self):
+        old = os.path.join(self.tmp, ps.STAGING_PREFIX + "20260101_000000_abcdef.gdb")
         os.makedirs(old)
         unrelated = os.path.join(self.tmp, "keep_me.gdb")
         os.makedirs(unrelated)
-        self.run_load(FakeArcpy(), [helpers.project([helpers.activity()])])
+        arcpy = FakeArcpy()
+        self.run_load(arcpy, [helpers.project([helpers.activity()])])
         self.assertFalse(os.path.exists(old))
         self.assertTrue(os.path.exists(unrelated))
+        self.assertEqual(arcpy.calls[:2], ["CreateFileGDB", "CreateFeatureclass"], "nothing is deleted before the load")
+
+    def test_restore_copy_survives_runs_that_fail_before_the_truncate(self):
+        projects = [helpers.project([helpers.activity()] * 2)]
+        self.assertRaises(ps.LoadError, self.run_load, FakeArcpy(fail_append=True), projects)
+        kept = self.staging_folders()
+        self.assertEqual(len(kept), 1)
+        # The next runs fail before the truncate: an empty API result, then a bad feature in staging.
+        self.assertRaises(ps.GuardError, self.run_load, FakeArcpy(rows=existing_rows(2)), [])
+        self.assertRaises(RuntimeError, self.run_load, FakeArcpy(fail_on_staging_insert=1), projects)
+        self.assertIn(kept[0], self.staging_folders(), "the restore copy is still there")
+        self.run_load(FakeArcpy(), projects)
+        self.assertEqual(self.staging_folders(), [], "a successful load deletes all staging")
+
+    def test_geometry_without_its_spatial_reference_stops_before_the_target(self):
+        before = existing_rows(3)
+        arcpy = FakeArcpy(rows=list(before), drops_spatial_reference=True)
+        try:
+            self.run_load(arcpy, [helpers.project([helpers.activity()] * 3)])
+            self.fail("expected SyncError")
+        except ps.SyncError as e:
+            self.assertIn("AsShape", str(e))
+        self.assertEqual(arcpy.rows, before)
+        self.assertNotIn("TruncateTable", arcpy.calls)
 
     def test_empty_api_result_does_not_touch_the_target(self):
         arcpy = FakeArcpy(rows=existing_rows(5))
@@ -196,13 +222,66 @@ class RunLoadTest(TempDirTestCase):
 
 
 class RunCheckTest(TempDirTestCase):
-    def test_reports_without_writing(self):
-        arcpy = FakeArcpy(rows=existing_rows(4) + existing_rows(3, fiscal_year=2024))
+    def run_check(self, arcpy, **overrides):
         summary = ps.RunSummary("check", "TEST")
-        ps.run_check(self.config(), summary, arcpy=arcpy, now_utc=NOW)
+        ps.run_check(self.config(**overrides), summary, arcpy=arcpy, now_utc=NOW)
+        return summary
+
+    def test_tests_staging_without_touching_the_target(self):
+        before = existing_rows(4) + existing_rows(3, fiscal_year=2024)
+        arcpy = FakeArcpy(rows=list(before))
+        summary = self.run_check(arcpy)
         self.assertEqual(summary.values["features"], 7)
-        self.assertEqual(arcpy.calls, [])
-        self.assertEqual(os.listdir(self.tmp), [], "the writability probe cleans up after itself")
+        self.assertEqual(arcpy.calls, ["CreateFileGDB", "CreateFeatureclass", "Delete"])
+        self.assertEqual(arcpy.staging_inserts, 1)
+        self.assertEqual(arcpy.rows, before)
+        self.assertEqual(os.listdir(self.tmp), [], "the check deletes its staging geodatabase")
+
+    def test_keeps_a_restore_copy_left_by_a_failed_load(self):
+        kept = os.path.join(self.tmp, ps.STAGING_PREFIX + "20260101_000000_abcdef.gdb")
+        os.makedirs(kept)
+        self.run_check(FakeArcpy())
+        self.assertEqual(os.listdir(self.tmp), [os.path.basename(kept)])
+
+    def test_staging_failure_fails_the_check(self):
+        arcpy = FakeArcpy(rows=existing_rows(2), fail_create_gdb=True)
+        self.assertRaises(RuntimeError, self.run_check, arcpy)
+        self.assertEqual(len(arcpy.rows), 2)
+
+    def test_expected_sample_position_matches_independent_albers_maths(self):
+        x, y = bc_albers(*ps.SAMPLE_LON_LAT)
+        self.assertAlmostEqual(x, ps.SAMPLE_EXPECTED_3005[0], delta=1.0)
+        self.assertAlmostEqual(y, ps.SAMPLE_EXPECTED_3005[1], delta=1.0)
+
+    def test_dropped_spatial_reference_fails_the_check(self):
+        arcpy = FakeArcpy(drops_spatial_reference=True)
+        try:
+            self.run_check(arcpy)
+            self.fail("expected SyncError")
+        except ps.SyncError as e:
+            self.assertIn("AsShape", str(e))
+        self.assertNotIn("CreateFileGDB", arcpy.calls)
+
+    def test_misplaced_sample_point_fails_the_check(self):
+        original = fake_arcpy.bc_albers
+        fake_arcpy.bc_albers = lambda lon, lat: tuple(v + 500.0 for v in original(lon, lat))
+        try:
+            try:
+                self.run_check(FakeArcpy())
+                self.fail("expected SyncError")
+            except ps.SyncError as e:
+                self.assertIn("707 m from where it belongs", str(e))
+        finally:
+            fake_arcpy.bc_albers = original
+
+    def test_position_is_not_checked_for_a_target_in_another_projection(self):
+        self.run_check(FakeArcpy(wkid=3157))  # the fake leaves coordinates unprojected; no error
+
+    def test_sample_feature_has_every_field_and_starts_at_the_sample_point(self):
+        rows = ps.sample_rows(2026)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual([name for name in ps.FIELD_NAMES if rows[0][name] is None], [])
+        self.assertEqual(tuple(rows[0][ps.GEOMETRY_KEY]["rings"][0][0]), ps.SAMPLE_LON_LAT)
 
 
 class DryRunTest(TempDirTestCase):

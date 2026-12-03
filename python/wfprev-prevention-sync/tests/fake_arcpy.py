@@ -3,11 +3,37 @@
 without ArcGIS. It models the target feature class, staging file geodatabases
 (as real folders, so the script's folder cleanup works), and the tools the
 script calls. Every tool call is recorded in `calls`, so tests can check the
-order. Failure switches simulate ArcGIS errors at each step. It does not
-project geometry: it records the spatial reference and transformation used."""
+order. Failure switches simulate ArcGIS errors at each step. projectAs from
+WGS 84 to BC Albers uses the real Albers formula (no datum shift), so --check's
+position test is checked against independent maths; a geometry without a
+spatial reference comes back unprojected, the failure the script guards against."""
+import math
 import os
 import re
 import shutil
+
+
+def bc_albers(lon, lat):
+    """EPSG:3005 NAD83 / BC Albers on GRS80 (Snyder, Map Projections, 14-3 to 14-12)."""
+    a, f = 6378137.0, 1 / 298.257222101
+    e2 = 2 * f - f * f
+    e = math.sqrt(e2)
+    lat0, lat1, lat2, lon0 = [math.radians(v) for v in (45.0, 50.0, 58.5, -126.0)]
+
+    def q(p):
+        s = math.sin(p)
+        return (1 - e2) * (s / (1 - e2 * s * s) - math.log((1 - e * s) / (1 + e * s)) / (2 * e))
+
+    def m(p):
+        s = math.sin(p)
+        return math.cos(p) / math.sqrt(1 - e2 * s * s)
+
+    n = (m(lat1) ** 2 - m(lat2) ** 2) / (q(lat2) - q(lat1))
+    c = m(lat1) ** 2 + n * q(lat1)
+    rho0 = a * math.sqrt(c - n * q(lat0)) / n
+    rho = a * math.sqrt(c - n * q(math.radians(lat))) / n
+    theta = n * (math.radians(lon) - lon0)
+    return 1000000.0 + rho * math.sin(theta), rho0 - rho * math.cos(theta)
 
 
 class FakeField(object):
@@ -41,7 +67,12 @@ class FakeGeometry(object):
         return FakePoint(x, y)
 
     def projectAs(self, spatial_reference, transformation=None):
-        return FakeGeometry(self.esri_json, spatial_reference, transformation)
+        source = getattr(self.spatialReference, "factoryCode", None)
+        esri_json = self.esri_json
+        if source == 4326 and spatial_reference.factoryCode == 3005:
+            esri_json = dict(esri_json, rings=[[list(bc_albers(x, y)) for x, y in ring]
+                                               for ring in esri_json["rings"]])
+        return FakeGeometry(esri_json, spatial_reference, transformation)
 
 
 class _Describe(object):
@@ -90,7 +121,8 @@ class FakeArcpy(object):
     TARGET = "Database Connections\\TEST.sde\\sde.FMLOADER.TEST_FC"
 
     def __init__(self, rows=None, fields=None, versioned=False, shape_type="Polygon", wkid=3005,
-                 fail_on_staging_insert=None, fail_truncate=False, fail_append=False, append_drops=0):
+                 fail_on_staging_insert=None, fail_truncate=False, fail_append=False, append_drops=0,
+                 drops_spatial_reference=False, fail_create_gdb=False):
         self.tables = {self.TARGET: _Table(fields if fields is not None else default_fields(),
                                            FakeSpatialReference(wkid), shape_type, versioned,
                                            rows if rows is not None else [])}
@@ -100,6 +132,8 @@ class FakeArcpy(object):
         self.fail_truncate = fail_truncate
         self.fail_append = fail_append
         self.append_drops = append_drops  # rows Append silently loses
+        self.drops_spatial_reference = drops_spatial_reference  # AsShape ignores the JSON's spatialReference
+        self.fail_create_gdb = fail_create_gdb
         self.staging_inserts = 0
         self.da = _FakeDa(self)
 
@@ -131,6 +165,8 @@ class FakeArcpy(object):
 
     def AsShape(self, obj, esri_json=False):
         assert esri_json, "prevention_sync must pass Esri JSON"
+        if self.drops_spatial_reference:
+            return FakeGeometry(obj, None)
         return FakeGeometry(obj, FakeSpatialReference(obj["spatialReference"]["wkid"]))
 
     def AddFieldDelimiters(self, datasource, field):
@@ -142,6 +178,8 @@ class FakeArcpy(object):
     # tools -----------------------------------------------------------------
     def CreateFileGDB_management(self, folder, name):
         self.calls.append("CreateFileGDB")
+        if self.fail_create_gdb:
+            raise RuntimeError("ERROR 000732: simulated CreateFileGDB failure")
         path = os.path.join(folder, name)
         os.makedirs(path)  # a real folder, so the script's cleanup can find it
         self.gdbs.add(path)

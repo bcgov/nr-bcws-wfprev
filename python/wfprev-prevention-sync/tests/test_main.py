@@ -84,11 +84,19 @@ class MainTest(unittest.TestCase):
         self.assertEqual(ps.main([]), ps.EXIT_FAILED)
         self.assertIn("layer may be EMPTY", self.emails[0])
 
-    def test_config_error_exits_2(self):
+    def test_config_error_exits_2_and_emails(self):
         def fail(**kwargs):
             raise ps.ConfigError("no secret")
         ps.load_config = fail
         self.assertEqual(ps.main([]), ps.EXIT_CONFIG)
+        self.assertEqual(len(self.emails), 1, "a scheduled run that can't read its config still alerts")
+
+    def test_config_error_in_check_does_not_email(self):
+        def fail(**kwargs):
+            raise ps.ConfigError("placeholder")
+        ps.load_config = fail
+        self.assertEqual(ps.main(["--check"]), ps.EXIT_CONFIG)
+        self.assertEqual(self.emails, [])
 
     def test_unexpected_error_exits_1(self):
         def fail(cfg, summary, force=False):
