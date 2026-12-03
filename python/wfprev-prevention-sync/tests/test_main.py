@@ -49,6 +49,20 @@ class SafeConsoleLoggingTest(unittest.TestCase):
         self.assertIn(b"Br\xfblage", console.getvalue())
 
 
+class ErrorTextTest(unittest.TestCase):
+    def test_unicode_message(self):
+        self.assertEqual(ps._error_text(RuntimeError(u"Brûlage – Unit 3")), u"Br?lage ? Unit 3")
+
+    def test_byte_string_message_with_non_ascii_bytes(self):
+        # Python 2: unicode(e) raises UnicodeDecodeError here; the fallback decodes it as UTF-8.
+        text = ps._error_text(RuntimeError(u"Brûlage".encode("utf-8")))
+        self.assertIn("Br", text)
+        text.encode("ascii")  # raises if anything non-ASCII got through
+
+    def test_plain_message(self):
+        self.assertEqual(ps._error_text(ps.SyncError("drop")), "drop")
+
+
 class MainTest(unittest.TestCase):
     """main() wiring: exit codes, and the failure email only for load runs."""
 
@@ -82,6 +96,14 @@ class MainTest(unittest.TestCase):
             raise ps.LoadError("the target was truncated but Append failed")
         ps.run_load = fail
         self.assertEqual(ps.main([]), ps.EXIT_FAILED)
+        self.assertIn("layer may be EMPTY", self.emails[0])
+
+    def test_non_ascii_error_still_emails(self):
+        def fail(cfg, summary, force=False):
+            raise ps.LoadError(u"Append failed: Brûlage dirigé – Unit 3")
+        ps.run_load = fail
+        self.assertEqual(ps.main([]), ps.EXIT_FAILED)
+        self.assertEqual(len(self.emails), 1)
         self.assertIn("layer may be EMPTY", self.emails[0])
 
     def test_config_error_exits_2_and_emails(self):

@@ -2,38 +2,40 @@
 # ---------------------------------------------------------------------------
 # prevention_sync.py
 #
-# Loads the WFPREV (ReMi) prevention activity layer into the Wildfire SDE.
+# Loads the WFPREV (ReMi) prevention activity layer into the Wildfire SDE
+# (sde.FMLOADER.FM_REMI_WRR).
 #
-# Every run:
-#   1. Checks the target feature class (fields, types, shape type).
-#   2. Gets a token for the WFPREV-SPATIAL-JOB WebADE client.
-#   3. Fetches the whole layer from the WFPREV API
-#      (GET /spatial-export/changes?since=1970-01-01T00:00:00Z, paged).
-#   4. Checks the result is safe to load (not empty, no large unexplained drop).
-#   5. Writes every feature, projected from WGS 84 (4326) to the target's spatial
-#      reference, into a staging feature class in a temporary file geodatabase
-#      created from the target's schema.
-#   6. Truncates the target (TruncateTable) and appends the staging features
-#      (Append, NO_TEST), the same pattern as the other Wildfire GIS load jobs.
-#      Everything that can fail on bad data happens before the truncate.
+# Each run replaces the full layer:
+#   1. Validates the target feature class (fields, types, polygon, non-versioned).
+#   2. Requests a bearer token for the WFPREV-SPATIAL-JOB WebADE client.
+#   3. Fetches all projects from GET /spatial-export/changes?since=1970-01-01T00:00:00Z.
+#   4. Runs safety checks (non-empty result, no sudden large drop).
+#   5. Stages projected features (EPSG:4326 -> target SR) in a temp File GDB and
+#      runs CheckGeometry to skip invalid shapes (e.g. self-intersecting rings).
+#   6. Truncates the target (TruncateTable) and appends staging (Append, NO_TEST),
+#      matching the other Wildfire GIS load jobs. Any bad data fails before truncate.
 #
-# The layer holds ACTIVE activities in the current or a future fiscal year and
-# COMPLETED activities from any fiscal year (WFPREV view wfprev.project_activity_svw).
+# Published data (wfprev.project_activity_svw):
+#   ACTIVE activities in the current or future fiscal year, plus COMPLETED
+#   activities from any fiscal year.
 #
-# Runs on ArcMap's Python 2.7 (arcpy). Standard library only.
+# Runtime: ArcMap Python 2.7 (arcpy), standard library only.
+# Locking: One load or --check runs at a time via TEMP_DIR\prevention_sync.lock.
+#          Geoprocessing history is disabled (SetLogHistory(False)) each run.
 #
 # Usage:
-#   python prevention_sync.py               load the target (the scheduled run)
-#   python prevention_sync.py --dry-run     fetch from the API only, write GeoJSON
-#   python prevention_sync.py --check       check the target, projection and staging; target untouched
-#   python prevention_sync.py --target X    load feature class X instead (e.g. a file GDB)
+#   python prevention_sync.py               load the target (scheduled run)
+#   python prevention_sync.py --dry-run     fetch from API only, write GeoJSON
+#   python prevention_sync.py --check       verify target, projection & staging (read-only)
+#   python prevention_sync.py --target X    load feature class X instead (e.g. scratch GDB)
 #   python prevention_sync.py --force       load even if a safety check fails
 #
-# Exit codes: 0 ok, 2 configuration or schema problem, 1 run failed. A failed run
-# leaves the target unchanged, except when the append fails after the truncate:
-# the email then says the layer may be empty and where the staging data is kept.
+# Exit codes:
+#   0 = ok
+#   1 = run failed (target unchanged unless Append fails after truncate; email warns)
+#   2 = configuration or target schema problem
 #
-# Maintained in the WFPREV repository: python/wfprev-prevention-sync. See README.md.
+# Maintained in the WFPREV repo: python/wfprev-prevention-sync (see README.md).
 # ---------------------------------------------------------------------------
 from __future__ import absolute_import, division, print_function
 
@@ -51,26 +53,26 @@ from __future__ import absolute_import, division, print_function
 ENV_NAME = "INT"
 API_BASE_URL = "https://remiplanner-int.nrs.gov.bc.ca/wfprev-api"
 TOKEN_URL = "https://wfappsi.nrs.gov.bc.ca/pub/oauth2/v1/oauth/token"
-SDE_FEATURE_CLASS = "Database Connections\\<INT connection>.sde\\sde.FMLOADER.<FEATURE_CLASS_NAME>"
+SDE_FEATURE_CLASS = "Database Connections\\<INT connection>.sde\\sde.FMLOADER.FM_REMI_WRR"
 
 # --- TST: WFPREV TEST -> Wildfire SDE TST ----------------------------------
 # ENV_NAME = "TST"
 # API_BASE_URL = "https://remiplanner-tst.nrs.gov.bc.ca/wfprev-api"
 # TOKEN_URL = "https://wfappst.nrs.gov.bc.ca/pub/oauth2/v1/oauth/token"
-# SDE_FEATURE_CLASS = "Database Connections\\<TST connection>.sde\\sde.FMLOADER.<FEATURE_CLASS_NAME>"
+# SDE_FEATURE_CLASS = "Database Connections\\<TST connection>.sde\\sde.FMLOADER.FM_REMI_WRR"
 
 # --- PRD: WFPREV PROD -> Wildfire SDE PRD ----------------------------------
 # ENV_NAME = "PRD"
 # API_BASE_URL = "https://remiplanner.nrs.gov.bc.ca/wfprev-api"
 # TOKEN_URL = "https://wfapps.nrs.gov.bc.ca/pub/oauth2/v1/oauth/token"
-# SDE_FEATURE_CLASS = "Database Connections\\WMBSDEP1.nrs.bcgov - FMLOADER.sde\\sde.FMLOADER.<FEATURE_CLASS_NAME>"
+# SDE_FEATURE_CLASS = "Database Connections\\WMBSDEP1.nrs.bcgov - FMLOADER.sde\\sde.FMLOADER.FM_REMI_WRR"
 
 # --- LOCAL: developer machine, WFPREV API in docker (mock auth) ------------
 # Set WFPREV_ACCESS_TOKEN=mock_token; TOKEN_URL is then not used.
 # ENV_NAME = "LOCAL"
 # API_BASE_URL = "http://localhost:8080/wfprev-api"
 # TOKEN_URL = ""
-# SDE_FEATURE_CLASS = "C:\\Temp\\prevention_test.gdb\\<FEATURE_CLASS_NAME>"
+# SDE_FEATURE_CLASS = "C:\\Temp\\prevention_test.gdb\\FM_REMI_WRR"
 
 # ---------------------------------------------------------------------------
 # Settings shared by every environment.
@@ -98,7 +100,10 @@ PROXY_URL = None                   # e.g. "http://proxy.example:8080"; None = sy
 # Safety check: do not load if the new number of features for the current
 # fiscal year (or later) is below this share of what the target holds now.
 # Previous fiscal years are ignored, so the April 1 rollover does not trip it.
+# The check only applies once the target holds at least MIN_GUARD_COUNT such
+# features, so cancelling one of a handful does not stop the load.
 MIN_KEEP_RATIO = 0.5
+MIN_GUARD_COUNT = 10
 
 # Failure email (same SMTP relay as the other Wildfire GIS jobs)
 SEND_EMAIL = True
@@ -106,9 +111,11 @@ SMTP_HOST = "apps.smtp.gov.bc.ca"
 EMAIL_FROM = "HPRARC@gov.bc.ca"
 EMAIL_TO = "BCWILDFIREGEO@gov.bc.ca"   # comma-separated for several
 
-# Folder for the staging file geodatabases (prevention_sync_<timestamp>_<id>.gdb).
-# They are deleted after each successful load. After a failed load they are kept,
-# so the last staged data can be appended by hand. None = the temp folder of the
+# Folder for the staging file geodatabases (prevention_sync_<timestamp>_<id>.gdb)
+# and the lock file (prevention_sync.lock) that stops two runs overlapping.
+# A run deletes its staging geodatabase when it ends, except after a failed
+# Append: that one is kept, so the layer can be restored by appending it by hand,
+# and is deleted after the next successful load. None = the temp folder of the
 # account running the job.
 TEMP_DIR = None                    # e.g. "E:\\Temp\\PreventionSync"
 
@@ -240,6 +247,10 @@ class LoadError(SyncError):
     """The target was truncated but the append failed: the layer may be empty."""
 
 
+class LockError(SyncError):
+    """Another load or check is still running."""
+
+
 class _RetryableError(Exception):
     pass
 
@@ -253,7 +264,8 @@ class Config(object):
                  transformation=GEOGRAPHIC_TRANSFORMATION,
                  http_timeout=HTTP_TIMEOUT_SECONDS, http_retries=HTTP_RETRIES,
                  http_backoff=HTTP_RETRY_BACKOFF_SECONDS, proxy_url=PROXY_URL,
-                 min_keep_ratio=MIN_KEEP_RATIO, send_email=SEND_EMAIL, smtp_host=SMTP_HOST,
+                 min_keep_ratio=MIN_KEEP_RATIO, min_guard_count=MIN_GUARD_COUNT,
+                 send_email=SEND_EMAIL, smtp_host=SMTP_HOST,
                  email_from=EMAIL_FROM, email_to=EMAIL_TO, temp_dir=None):
         self.env_name = env_name
         self.temp_dir = temp_dir or TEMP_DIR or tempfile.gettempdir()
@@ -269,6 +281,7 @@ class Config(object):
         self.http_backoff = http_backoff
         self.proxy_url = proxy_url
         self.min_keep_ratio = min_keep_ratio
+        self.min_guard_count = min_guard_count
         self.send_email = send_email
         self.smtp_host = smtp_host
         self.email_from = email_from
@@ -301,6 +314,8 @@ def validate_config(cfg, needs_api=True, needs_target=True):
             problems.append("SDE_FEATURE_CLASS still has a placeholder: %s" % cfg.target)
     if not 0 <= cfg.min_keep_ratio <= 1:
         problems.append("MIN_KEEP_RATIO must be between 0 and 1")
+    if cfg.min_guard_count < 0:
+        problems.append("MIN_GUARD_COUNT must not be negative")
     if problems:
         raise ConfigError("; ".join(problems))
 
@@ -321,6 +336,18 @@ def _snippet(data, limit=200):
         data = data.decode("utf-8", "replace")
     data = re.sub(r"\s+", " ", data or "").strip()[:limit]
     return data.encode("ascii", "replace").decode("ascii")
+
+
+def _error_text(error):
+    """An exception's message as ASCII, safe to format into a log line or email.
+    On Python 2, str() raises UnicodeEncodeError for a message holding non-ASCII
+    text (arcpy errors can quote paths or values), and unicode() raises
+    UnicodeDecodeError for a byte-string message with non-ASCII bytes."""
+    try:
+        text = text_type(error)
+    except UnicodeError:
+        text = str(error).decode("utf-8", "replace")  # only reached on Python 2
+    return text.encode("ascii", "replace").decode("ascii")
 
 
 def _read_body(response):
@@ -398,7 +425,9 @@ class HttpClient(object):
 # Token
 # ---------------------------------------------------------------------------
 def fetch_access_token(http, token_url, client_id, client_secret):
-    query = urlencode([("grant_type", "client_credentials"), ("disableDeveloperFilter", "true")])
+    # The same parameters as the documented WebADE token call (server/wfprev-api/README.md).
+    query = urlencode([("grant_type", "client_credentials"), ("response_type", "token"),
+                       ("disableDeveloperFilter", "true")])
     url = token_url + ("&" if "?" in token_url else "?") + query
     credentials = base64.b64encode(_to_bytes(client_id) + b":" + _to_bytes(client_secret)).decode("ascii")
     try:
@@ -653,8 +682,12 @@ def current_fiscal_year(now_utc):
     return now_utc.year if now_utc.month >= 4 else now_utc.year - 1
 
 
-def check_guards(new_rows, existing_current_count, fiscal_year, min_keep_ratio, force):
-    """Raises GuardError when a load looks unsafe. Returns a list of warnings."""
+def check_guards(new_rows, existing_current_count, fiscal_year, min_keep_ratio, force,
+                 min_guard_count=MIN_GUARD_COUNT):
+    """Raises GuardError when a load looks unsafe. Returns a list of warnings.
+    The drop check is skipped while the target holds fewer than min_guard_count
+    features for the current fiscal year onward: with a handful of features, one
+    cancellation can halve the count."""
     warnings = []
     if not new_rows:
         message = "the API returned no features; the layer would be emptied"
@@ -663,7 +696,8 @@ def check_guards(new_rows, existing_current_count, fiscal_year, min_keep_ratio, 
         warnings.append(message + " (--force)")
     new_current = sum(1 for r in new_rows
                       if r.get(FISCAL_YEAR_FIELD) is not None and r[FISCAL_YEAR_FIELD] >= fiscal_year)
-    if existing_current_count and new_current < existing_current_count * min_keep_ratio:
+    if (existing_current_count and existing_current_count >= min_guard_count
+            and new_current < existing_current_count * min_keep_ratio):
         message = ("features for fiscal year %d onward would drop from %d to %d (below %d%%)"
                    % (fiscal_year, existing_current_count, new_current, int(min_keep_ratio * 100)))
         if not force:
@@ -681,6 +715,64 @@ def import_arcpy():
     except ImportError:
         raise ConfigError("arcpy is not available; run this script with ArcMap's Python")
     return arcpy
+
+
+def disable_log_history(arcpy):
+    """Stops arcpy recording every tool run in the target's metadata and in the
+    account's geoprocessing history files. At one load every 15 minutes both
+    would grow without limit. The other Wildfire GIS load jobs do the same
+    (arcpy.gp.logHistory = False)."""
+    if hasattr(arcpy, "SetLogHistory"):
+        arcpy.SetLogHistory(False)
+    else:
+        arcpy.gp.logHistory = False
+
+
+LOCK_FILE = "prevention_sync.lock"
+
+
+class RunLock(object):
+    """Stops a second load or check starting while one is still running, e.g. a
+    run started by hand during a scheduled one. The lock is an operating-system
+    lock on a file in TEMP_DIR, so it is released when the process ends, even if
+    the process is killed: a crashed run never leaves a stale lock. The file
+    itself stays in TEMP_DIR."""
+
+    def __init__(self, folder):
+        self.path = os.path.join(folder, LOCK_FILE)
+        self.handle = None
+
+    def __enter__(self):
+        folder = os.path.dirname(self.path)
+        if not os.path.isdir(folder):
+            os.makedirs(folder)
+        handle = open(self.path, "a+")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (IOError, OSError):
+            handle.close()
+            raise LockError("another prevention_sync load or check is still running "
+                            "(it holds the lock on %s); this run did nothing" % self.path)
+        self.handle = handle
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.handle.seek(0)
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
+        except (IOError, OSError):
+            pass  # closing the file releases the lock anyway
+        finally:
+            self.handle.close()  # also releases the POSIX flock
+        return False
 
 
 class TargetInfo(object):
@@ -767,13 +859,15 @@ def delete_gdb(arcpy, path):
     try:
         arcpy.Delete_management(path)
     except Exception as e:
-        LOG.info("Staging geodatabase %s will be deleted after the next successful load (%s)", path, e)
+        LOG.info("Staging geodatabase %s will be deleted after the next successful load (%s)",
+                 path, _error_text(e))
 
 
 def delete_staging(arcpy, temp_dir):
     """Deletes every staging geodatabase in temp_dir. Called only after a
     successful load, so the staging data kept after a failed Append survives
-    until the layer has been reloaded."""
+    until the layer has been reloaded. (Every other run deletes its own staging
+    when it ends.)"""
     if not os.path.isdir(temp_dir):
         return
     for name in sorted(os.listdir(temp_dir)):
@@ -784,25 +878,65 @@ def delete_staging(arcpy, temp_dir):
 def build_staging(arcpy, info, rows, temp_dir, transformation):
     """Writes rows into a new staging feature class (a file geodatabase created
     from the target's schema, in the target's spatial reference). Bad values or
-    geometry fail here, before the target is touched. Returns (gdb, staging)."""
+    geometry fail here, before the target is touched, and the half-built
+    geodatabase is deleted. Returns (gdb, staging)."""
     if not os.path.isdir(temp_dir):
         os.makedirs(temp_dir)
     # Unique even within a second: earlier staging can still be there (see delete_staging).
     gdb_name = "%s%s_%s.gdb" % (STAGING_PREFIX, time.strftime("%Y%m%d_%H%M%S"), uuid.uuid4().hex[:6])
     gdb = os.path.join(temp_dir, gdb_name)
     arcpy.CreateFileGDB_management(temp_dir, gdb_name)
-    arcpy.CreateFeatureclass_management(gdb, STAGING_FC, "POLYGON", info.path, "DISABLED", "DISABLED",
-                                        info.spatial_reference)
-    staging = os.path.join(gdb, STAGING_FC)
-    field_list = [info.actual_names[name] for name in FIELD_NAMES] + ["SHAPE@"]
-    with arcpy.da.InsertCursor(staging, field_list) as cursor:
-        for row in rows:
-            geometry = to_target_geometry(arcpy, row[GEOMETRY_KEY], info.spatial_reference, transformation)
-            cursor.insertRow([row[name] for name in FIELD_NAMES] + [geometry])
-    staged = count_rows(arcpy, staging)
-    if staged != len(rows):
-        raise SyncError("staging holds %d feature(s), expected %d" % (staged, len(rows)))
+    built = False
+    try:
+        arcpy.CreateFeatureclass_management(gdb, STAGING_FC, "POLYGON", info.path, "DISABLED", "DISABLED",
+                                            info.spatial_reference)
+        staging = os.path.join(gdb, STAGING_FC)
+        field_list = [info.actual_names[name] for name in FIELD_NAMES] + ["SHAPE@"]
+        with arcpy.da.InsertCursor(staging, field_list) as cursor:
+            for row in rows:
+                geometry = to_target_geometry(arcpy, row[GEOMETRY_KEY], info.spatial_reference, transformation)
+                cursor.insertRow([row[name] for name in FIELD_NAMES] + [geometry])
+        staged = count_rows(arcpy, staging)
+        if staged != len(rows):
+            raise SyncError("staging holds %d feature(s), expected %d" % (staged, len(rows)))
+        built = True
+    finally:
+        if not built:
+            # Otherwise a fault that lasts (a bad feature, say) leaves one per run.
+            delete_gdb(arcpy, gdb)
     return gdb, staging
+
+
+GEOMETRY_PROBLEMS_TABLE = "geometry_problems"
+
+
+def skip_invalid_geometry(arcpy, info, gdb, staging):
+    """Finds geometry problems in staging with CheckGeometry (e.g. self-intersecting
+    rings, which WFPREV accepts) and deletes those features from staging, logging
+    each one with its activity. They are skipped, not repaired: an activity
+    missing from the layer gets noticed and looked into, while a repair that
+    guessed wrong would show the wrong shape. This runs before the target is
+    touched, so a shape the SDE might reject can't fail the Append after the
+    truncate. Returns the ACTIVITY_GUID values of the skipped features."""
+    table = os.path.join(gdb, GEOMETRY_PROBLEMS_TABLE)
+    arcpy.CheckGeometry_management(staging, table)
+    problems = OrderedDict()
+    with arcpy.da.SearchCursor(table, ["FEATURE_ID", "PROBLEM"]) as cursor:
+        for feature_id, problem in cursor:
+            problems.setdefault(feature_id, []).append(problem)
+    skipped = set()
+    if not problems:
+        return skipped
+    fields = ["OID@", info.actual_names["ACTIVITY_GUID"], info.actual_names["PROJECT_NUMBER"]]
+    with arcpy.da.UpdateCursor(staging, fields) as cursor:
+        for oid, activity_guid, project_number in cursor:
+            if oid in problems:
+                LOG.warning("Skipping activity %s in project %s: invalid geometry (%s). It is left off the "
+                            "layer until its shape is fixed in ReMi",
+                            activity_guid, project_number, ", ".join(problems[oid]))
+                cursor.deleteRow()
+                skipped.add(to_esri_guid(activity_guid) if activity_guid is not None else None)
+    return skipped
 
 
 def truncate_and_append(arcpy, info, staging, expected):
@@ -811,12 +945,12 @@ def truncate_and_append(arcpy, info, staging, expected):
     try:
         arcpy.TruncateTable_management(info.path)
     except Exception as e:
-        raise SyncError("TruncateTable failed, so the target is unchanged: %s" % e)
+        raise SyncError("TruncateTable failed, so the target is unchanged: %s" % _error_text(e))
     try:
         arcpy.Append_management([staging], info.path, "NO_TEST")
         loaded = count_rows(arcpy, info.path)
     except Exception as e:
-        raise LoadError("the target was truncated but Append failed: %s" % e)
+        raise LoadError("the target was truncated but Append failed: %s" % _error_text(e))
     if loaded != expected:
         raise LoadError("the target holds %d feature(s) after Append, expected %d" % (loaded, expected))
     return loaded
@@ -862,9 +996,12 @@ def fetch_rows(cfg, http, summary):
 
 def run_load(cfg, summary, force=False, http=None, arcpy=None, now_utc=None):
     arcpy = arcpy or import_arcpy()
-    http = http or _make_http(cfg)
-    now_utc = now_utc or datetime.datetime.utcnow()
+    disable_log_history(arcpy)
+    with RunLock(cfg.temp_dir):
+        _load(cfg, summary, force, http or _make_http(cfg), arcpy, now_utc or datetime.datetime.utcnow())
 
+
+def _load(cfg, summary, force, http, arcpy, now_utc):
     info = describe_target(arcpy, cfg.target)
     LOG.info("Target %s", info.path)
 
@@ -874,23 +1011,44 @@ def run_load(cfg, summary, force=False, http=None, arcpy=None, now_utc=None):
 
     fiscal_year = current_fiscal_year(now_utc)
     existing_current = count_rows_from_fiscal_year(arcpy, info, fiscal_year)
-    for warning in check_guards(rows, existing_current, fiscal_year, cfg.min_keep_ratio, force):
+    for warning in check_guards(rows, existing_current, fiscal_year, cfg.min_keep_ratio, force,
+                                cfg.min_guard_count):
         LOG.warning(warning)
 
     LOG.info("Writing %d feature(s) to staging in %s (transformation=%s)", len(rows), cfg.temp_dir, cfg.transformation)
     gdb, staging = build_staging(arcpy, info, rows, cfg.temp_dir, cfg.transformation)
-
-    existing = count_rows(arcpy, info.path)
-    LOG.info("Truncating the target (%d feature(s)) and appending %d", existing, len(rows))
+    keep_staging = False
+    succeeded = False
     try:
-        loaded = truncate_and_append(arcpy, info, staging, len(rows))
-    except LoadError as e:
-        # Keep the staging data: appending it restores the layer by hand.
-        raise LoadError("%s. The layer may be EMPTY until the next successful run. "
-                        "The staging data is kept at %s" % (e, staging))
+        skipped = skip_invalid_geometry(arcpy, info, gdb, staging)
+        summary.set(("invalid_geometry", len(skipped)))
+        if skipped:
+            rows = [r for r in rows if r["ACTIVITY_GUID"] not in skipped]
+            # Check again without them: if most features had bad shapes, don't empty the layer.
+            for warning in check_guards(rows, existing_current, fiscal_year, cfg.min_keep_ratio, force,
+                                        cfg.min_guard_count):
+                LOG.warning(warning)
+            staged = count_rows(arcpy, staging)
+            if staged != len(rows):
+                raise SyncError("staging holds %d feature(s) after skipping invalid geometry, expected %d"
+                                % (staged, len(rows)))
+        existing = count_rows(arcpy, info.path)
+        LOG.info("Truncating the target (%d feature(s)) and appending %d", existing, len(rows))
+        try:
+            loaded = truncate_and_append(arcpy, info, staging, len(rows))
+        except LoadError as e:
+            # Keep the staging data: appending it restores the layer by hand.
+            keep_staging = True
+            raise LoadError("%s. The layer may be EMPTY until the next successful run. "
+                            "The staging data is kept at %s" % (_error_text(e), staging))
+        succeeded = True
+    finally:
+        if not succeeded and not keep_staging:
+            # The target is unchanged, so this staging isn't needed to restore it.
+            delete_gdb(arcpy, gdb)
     summary.set(("deleted", existing), ("inserted", loaded))
     LOG.info("Deleted %d and inserted %d feature(s)", existing, loaded)
-    delete_staging(arcpy, cfg.temp_dir)
+    delete_staging(arcpy, cfg.temp_dir)  # this staging and any restore copies kept by earlier failed runs
 
 
 def run_dry_run(cfg, summary, output_path, http=None):
@@ -925,7 +1083,12 @@ def _esri_rings_to_geojson(esri_json):
 
 def run_check(cfg, summary, arcpy=None, now_utc=None):
     arcpy = arcpy or import_arcpy()
-    now_utc = now_utc or datetime.datetime.utcnow()
+    disable_log_history(arcpy)
+    with RunLock(cfg.temp_dir):
+        _check(cfg, summary, arcpy, now_utc or datetime.datetime.utcnow())
+
+
+def _check(cfg, summary, arcpy, now_utc):
     info = describe_target(arcpy, cfg.target)
     fiscal_year = current_fiscal_year(now_utc)
     total = count_rows(arcpy, info.path)
@@ -944,8 +1107,13 @@ def run_check(cfg, summary, arcpy=None, now_utc=None):
     # The same staging steps as a load, with one sample feature; the target is not touched.
     apply_text_lengths(sample, info.field_lengths)
     gdb, staging = build_staging(arcpy, info, sample, cfg.temp_dir, cfg.transformation)
-    LOG.info("Staging works: created %s from the target's schema and wrote 1 sample feature", staging)
-    delete_gdb(arcpy, gdb)
+    try:
+        if skip_invalid_geometry(arcpy, info, gdb, staging):
+            raise SyncError("CheckGeometry flagged the sample feature as invalid")
+        LOG.info("Staging works: created %s from the target's schema, wrote 1 sample feature "
+                 "and checked its geometry", staging)
+    finally:
+        delete_gdb(arcpy, gdb)
     summary.set(("features", total))
 
 
@@ -996,14 +1164,18 @@ def check_projection(arcpy, info, esri_json, transformation):
 # Logging and email
 # ---------------------------------------------------------------------------
 class _SafeStreamHandler(logging.StreamHandler):
-    """Python 2 raises UnicodeEncodeError when printing non-ASCII text to a
-    cp1252 console; replace what the console cannot show instead."""
+    """Printing non-ASCII text to a cp1252 console raises UnicodeEncodeError;
+    replace what the console cannot show instead."""
 
     def emit(self, record):
         try:
             message = self.format(record)
-            if PY2 and isinstance(message, text_type):
-                message = message.encode(getattr(self.stream, "encoding", None) or "ascii", "replace")
+            encoding = getattr(self.stream, "encoding", None) or "ascii"
+            if PY2:
+                if isinstance(message, text_type):
+                    message = message.encode(encoding, "replace")
+            else:
+                message = message.encode(encoding, "replace").decode(encoding)
             self.stream.write(message + "\n")
             self.flush()
         except Exception:
@@ -1055,7 +1227,7 @@ def send_failure_email(cfg, subject, body):
         finally:
             server.quit()
     except Exception as e:  # never hide the original failure
-        LOG.warning("Could not send the failure email: %s", e)
+        LOG.warning("Could not send the failure email: %s", _error_text(e))
 
 
 # ---------------------------------------------------------------------------
@@ -1094,8 +1266,9 @@ def main(argv=None):
         return EXIT_OK
     except Exception as e:
         exit_code = EXIT_CONFIG if isinstance(e, ConfigError) else EXIT_FAILED
+        error_text = _error_text(e)
         if isinstance(e, SyncError):
-            LOG.error("%s: %s", type(e).__name__, e)
+            LOG.error("%s: %s", type(e).__name__, error_text)
         else:
             LOG.exception("Unexpected error")
         LOG.error(summary.line("FAILED"))
@@ -1104,7 +1277,7 @@ def main(argv=None):
                 # load_config failed (e.g. the secret's environment variable is missing for
                 # the job's account); the email settings don't depend on what it checks.
                 cfg = Config(ENV_NAME, API_BASE_URL, TOKEN_URL, SDE_FEATURE_CLASS)
-            body = "%s\n\n%s\n\nHost: %s\nLog: %s\n" % (e, summary.line("FAILED"), socket.gethostname(),
+            body = "%s\n\n%s\n\nHost: %s\nLog: %s\n" % (error_text, summary.line("FAILED"), socket.gethostname(),
                                                         log_path or "console only (LOG_DIR not set)")
             subject = "WFPREV prevention layer load FAILED (%s)" % ENV_NAME
             if isinstance(e, LoadError):

@@ -70,6 +70,8 @@ class TokenTest(unittest.TestCase):
         self.assertEqual(token, "abc")
         request = opener.requests[0]
         self.assertIn("grant_type=client_credentials", query(request))
+        self.assertIn("response_type=token", query(request))
+        self.assertIn("disableDeveloperFilter=true", query(request))
         expected = base64.b64encode(b"WFPREV-SPATIAL-JOB:s3cret").decode("ascii")
         self.assertEqual(request.get_header("Authorization"), "Basic " + expected)
 

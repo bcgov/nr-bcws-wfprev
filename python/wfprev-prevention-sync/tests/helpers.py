@@ -2,8 +2,8 @@
 """Shared test helpers: API response builders and a fake urllib opener.
 
 The response shape follows SpatialExportModel / ProjectActivityModel in the
-WFPREV API. Replace or extend with a captured response once the endpoint is
-deployed (plan step A8)."""
+WFPREV API. Replace or extend with a response captured from INT once the
+WFPREV-SPATIAL-JOB client can get a real token there."""
 import gzip
 import io
 import json

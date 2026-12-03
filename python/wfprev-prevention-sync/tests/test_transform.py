@@ -145,6 +145,18 @@ class GuardTest(unittest.TestCase):
     def test_rows_before_the_current_fiscal_year_do_not_count(self):
         self.assertRaises(ps.GuardError, ps.check_guards, self.rows(10, fiscal_year=2025), 10, 2026, 0.5, False)
 
+    def test_drop_is_not_checked_below_the_minimum_count(self):
+        # 3 features for this fiscal year, one cancelled: a third gone, but only one feature.
+        self.assertEqual(ps.check_guards(self.rows(1), 3, 2026, 0.5, False, min_guard_count=10), [])
+        self.assertEqual(ps.check_guards(self.rows(1), 9, 2026, 0.5, False, min_guard_count=10), [])
+
+    def test_drop_is_checked_from_the_minimum_count(self):
+        self.assertRaises(ps.GuardError, ps.check_guards, self.rows(4), 10, 2026, 0.5, False, 10)
+        self.assertRaises(ps.GuardError, ps.check_guards, self.rows(1), 3, 2026, 0.5, False, 0)
+
+    def test_empty_result_is_refused_even_below_the_minimum_count(self):
+        self.assertRaises(ps.GuardError, ps.check_guards, [], 3, 2026, 0.5, False, 10)
+
 
 if __name__ == "__main__":
     unittest.main()

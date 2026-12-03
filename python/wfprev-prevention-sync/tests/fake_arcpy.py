@@ -3,7 +3,8 @@
 without ArcGIS. It models the target feature class, staging file geodatabases
 (as real folders, so the script's folder cleanup works), and the tools the
 script calls. Every tool call is recorded in `calls`, so tests can check the
-order. Failure switches simulate ArcGIS errors at each step. projectAs from
+order. Failure switches simulate ArcGIS errors at each step, and CheckGeometry
+can be told to report bad shapes. projectAs from
 WGS 84 to BC Albers uses the real Albers formula (no datum shift), so --check's
 position test is checked against independent maths; a geometry without a
 spatial reference comes back unprojected, the failure the script guards against."""
@@ -122,7 +123,8 @@ class FakeArcpy(object):
 
     def __init__(self, rows=None, fields=None, versioned=False, shape_type="Polygon", wkid=3005,
                  fail_on_staging_insert=None, fail_truncate=False, fail_append=False, append_drops=0,
-                 drops_spatial_reference=False, fail_create_gdb=False):
+                 drops_spatial_reference=False, fail_create_gdb=False, bad_geometries=0,
+                 fail_check_geometry=False, fail_delete=False):
         self.tables = {self.TARGET: _Table(fields if fields is not None else default_fields(),
                                            FakeSpatialReference(wkid), shape_type, versioned,
                                            rows if rows is not None else [])}
@@ -130,12 +132,19 @@ class FakeArcpy(object):
         self.calls = []
         self.fail_on_staging_insert = fail_on_staging_insert  # raise on the n-th staging insert (1-based)
         self.fail_truncate = fail_truncate
-        self.fail_append = fail_append
+        self.fail_append = fail_append  # True, or the error message to raise
         self.append_drops = append_drops  # rows Append silently loses
         self.drops_spatial_reference = drops_spatial_reference  # AsShape ignores the JSON's spatialReference
         self.fail_create_gdb = fail_create_gdb
+        self.bad_geometries = bad_geometries  # CheckGeometry reports the first n staged features
+        self.fail_check_geometry = fail_check_geometry
+        self.fail_delete = fail_delete  # Delete_management raises (simulates a locked GDB)
+        self.log_history = True
         self.staging_inserts = 0
         self.da = _FakeDa(self)
+
+    def SetLogHistory(self, enabled):
+        self.log_history = enabled
 
     @property
     def rows(self):
@@ -204,13 +213,27 @@ class FakeArcpy(object):
         self.calls.append("Append")
         assert schema_type == "NO_TEST"
         if self.fail_append:
-            raise RuntimeError("ERROR 999999: simulated Append failure")
+            raise RuntimeError("ERROR 999999: simulated Append failure" if self.fail_append is True
+                               else self.fail_append)
         for source in inputs:
             rows = self.tables[source].rows
             self.tables[target].rows.extend(dict(r) for r in rows[:len(rows) - self.append_drops])
 
+    def CheckGeometry_management(self, in_features, out_table):
+        """Writes one problem row per bad feature, like the real tool's output table
+        (CLASS, FEATURE_ID = the feature's ObjectID, PROBLEM)."""
+        self.calls.append("CheckGeometry")
+        if self.fail_check_geometry:
+            raise RuntimeError("ERROR 000229: simulated CheckGeometry failure")
+        rows = self.tables[in_features].rows
+        problems = [{"CLASS": in_features, "FEATURE_ID": oid, "PROBLEM": u"self intersections"}
+                    for oid in range(1, min(self.bad_geometries, len(rows)) + 1)]
+        self.tables[out_table] = _Table([], None, rows=problems)
+
     def Delete_management(self, path):
         self.calls.append("Delete")
+        if self.fail_delete:
+            raise RuntimeError("ERROR 000601: Cannot delete %s. May be locked by another application." % path)
         for table in [t for t in self.tables if t.startswith(path + os.sep)]:
             del self.tables[table]
         self.gdbs.discard(path)
@@ -229,11 +252,16 @@ class _FakeDa(object):
             assert match, where_clause
             field, minimum = match.group(1), int(match.group(2))
             rows = [r for r in rows if r.get(field) is not None and r[field] >= minimum]
-        return _ListCursor([[r.get(f) for f in fields] for r in rows])
+        # ObjectIDs are 1-based positions; a where clause isn't combined with OID@ here.
+        return _ListCursor([[(i + 1) if f == "OID@" else r.get(f) for f in fields] for i, r in enumerate(rows)])
 
     def InsertCursor(self, path, fields):
         assert path != FakeArcpy.TARGET, "the target must only be loaded through Append"
         return _FakeInsertCursor(self.arcpy, self.arcpy.tables[path], fields)
+
+    def UpdateCursor(self, path, fields):
+        assert path != FakeArcpy.TARGET, "the target must only be loaded through Append"
+        return _FakeUpdateCursor(self.arcpy.tables[path], fields)
 
 
 class _ListCursor(object):
@@ -248,6 +276,30 @@ class _ListCursor(object):
 
     def __iter__(self):
         return iter(self._rows)
+
+
+class _FakeUpdateCursor(object):
+    """Iterates rows (OID@ = 1-based position when the cursor opened); deleteRow
+    removes the row last returned."""
+
+    def __init__(self, table, fields):
+        self.table = table
+        self.fields = fields
+        self._current = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def __iter__(self):
+        for i, row in enumerate(list(self.table.rows)):
+            self._current = row
+            yield [(i + 1) if f == "OID@" else row.get(f) for f in self.fields]
+
+    def deleteRow(self):
+        self.table.rows.remove(self._current)
 
 
 class _FakeInsertCursor(object):

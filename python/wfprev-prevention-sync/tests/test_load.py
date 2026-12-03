@@ -2,6 +2,7 @@
 import datetime
 import io
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -21,6 +22,35 @@ def api_results(projects):
 
 def existing_rows(count, fiscal_year=2026):
     return [{"FISCAL_YEAR": fiscal_year, "ACTIVITY_NAME": "old %d" % i} for i in range(count)]
+
+
+class CapturedLog(logging.Handler):
+    """Collects prevention_sync's log messages (Python 2.7's unittest has no assertLogs)."""
+
+    def __init__(self):
+        logging.Handler.__init__(self)
+        self.messages = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+    def __enter__(self):
+        ps.LOG.addHandler(self)
+        ps.LOG.setLevel(logging.INFO)
+        return self
+
+    def __exit__(self, *exc):
+        ps.LOG.removeHandler(self)
+        return False
+
+
+class DisableLogHistoryTest(unittest.TestCase):
+    def test_falls_back_to_gp_log_history(self):
+        class OldArcpy(object):
+            class gp(object):
+                logHistory = True
+        ps.disable_log_history(OldArcpy)
+        self.assertFalse(OldArcpy.gp.logHistory)
 
 
 class TempDirTestCase(unittest.TestCase):
@@ -90,7 +120,8 @@ class RunLoadTest(TempDirTestCase):
         projects = [helpers.project([helpers.activity(), helpers.activity()]),
                     helpers.project([helpers.activity(status="COMPLETED")])]
         summary = self.run_load(arcpy, projects)
-        self.assertEqual(arcpy.calls, ["CreateFileGDB", "CreateFeatureclass", "TruncateTable", "Append", "Delete"])
+        self.assertEqual(arcpy.calls, ["CreateFileGDB", "CreateFeatureclass", "CheckGeometry", "TruncateTable", "Append",
+                                       "Delete"])
         self.assertEqual(len(arcpy.rows), 3)
         self.assertTrue(all(not r["ACTIVITY_NAME"].startswith("old") for r in arcpy.rows))
         self.assertEqual(summary.values["deleted"], 3)
@@ -169,7 +200,7 @@ class RunLoadTest(TempDirTestCase):
         # The next runs fail before the truncate: an empty API result, then a bad feature in staging.
         self.assertRaises(ps.GuardError, self.run_load, FakeArcpy(rows=existing_rows(2)), [])
         self.assertRaises(RuntimeError, self.run_load, FakeArcpy(fail_on_staging_insert=1), projects)
-        self.assertIn(kept[0], self.staging_folders(), "the restore copy is still there")
+        self.assertEqual(self.staging_folders(), kept, "the restore copy is still there, and only it")
         self.run_load(FakeArcpy(), projects)
         self.assertEqual(self.staging_folders(), [], "a successful load deletes all staging")
 
@@ -213,6 +244,116 @@ class RunLoadTest(TempDirTestCase):
         self.assertEqual(arcpy.rows[0]["ACTIVITY_NAME"], u"x" * 10)
         self.assertEqual(summary.values["truncated"], 1)
 
+    def test_log_history_is_turned_off(self):
+        arcpy = FakeArcpy()
+        self.run_load(arcpy, [helpers.project([helpers.activity()])])
+        self.assertFalse(arcpy.log_history)
+
+    def test_bad_feature_in_staging_leaves_no_staging_behind(self):
+        arcpy = FakeArcpy(rows=existing_rows(3), fail_on_staging_insert=2)
+        self.assertRaises(RuntimeError, self.run_load, arcpy, [helpers.project([helpers.activity()] * 3)])
+        self.assertEqual(self.staging_folders(), [], "a fault that lasts must not leave one geodatabase per run")
+
+    def test_truncate_failure_leaves_no_staging_behind(self):
+        arcpy = FakeArcpy(rows=existing_rows(3), fail_truncate=True)
+        self.assertRaises(ps.SyncError, self.run_load, arcpy, [helpers.project([helpers.activity()] * 2)])
+        self.assertEqual(self.staging_folders(), [])
+
+    def test_invalid_geometry_is_skipped_and_logged_before_the_truncate(self):
+        arcpy = FakeArcpy(rows=existing_rows(3), bad_geometries=1)
+        bad, good = helpers.activity(), helpers.activity()
+        with CapturedLog() as log:
+            summary = self.run_load(arcpy, [helpers.project([bad, good])])
+        self.assertEqual(arcpy.calls[2:4], ["CheckGeometry", "TruncateTable"])
+        self.assertEqual([r["ACTIVITY_GUID"] for r in arcpy.rows], ["{%s}" % good["activityGuid"].upper()])
+        self.assertEqual(summary.values["invalid_geometry"], 1)
+        self.assertEqual(summary.values["inserted"], 1)
+        warnings = [m for m in log.messages if "Skipping activity" in m]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("{%s}" % bad["activityGuid"].upper(), warnings[0])
+        self.assertIn("project 1234", warnings[0])
+        self.assertIn("self intersections", warnings[0])
+
+    def test_valid_geometry_is_not_skipped(self):
+        arcpy = FakeArcpy()
+        summary = self.run_load(arcpy, [helpers.project([helpers.activity()])])
+        self.assertEqual(len(arcpy.rows), 1)
+        self.assertEqual(summary.values["invalid_geometry"], 0)
+
+    def test_invalid_geometry_matches_even_if_cursor_returns_lowercase_guid(self):
+        arcpy = FakeArcpy(bad_geometries=1)
+        original_update = arcpy.da.UpdateCursor
+
+        def lower_guid_cursor(path, fields):
+            cursor = original_update(path, fields)
+            for row in cursor.table.rows:
+                row["ACTIVITY_GUID"] = row["ACTIVITY_GUID"].strip("{}").lower()
+            return cursor
+
+        arcpy.da.UpdateCursor = lower_guid_cursor
+        bad, good = helpers.activity(), helpers.activity()
+        summary = self.run_load(arcpy, [helpers.project([bad, good])])
+        self.assertEqual(summary.values["invalid_geometry"], 1)
+        self.assertEqual(summary.values["inserted"], 1)
+
+    def test_locked_staging_gdb_is_only_tried_once_on_success(self):
+        arcpy = FakeArcpy(fail_delete=True)
+        self.run_load(arcpy, [helpers.project([helpers.activity()])])
+        self.assertEqual(arcpy.calls.count("Delete"), 1)
+        self.assertEqual(len(self.staging_folders()), 1)
+
+    def test_mostly_invalid_geometry_does_not_empty_the_layer(self):
+        before = existing_rows(10)
+        arcpy = FakeArcpy(rows=list(before), bad_geometries=8)
+        self.assertRaises(ps.GuardError, self.run_load, arcpy, [helpers.project([helpers.activity()] * 10)])
+        self.assertEqual(arcpy.rows, before)
+        self.assertNotIn("TruncateTable", arcpy.calls)
+        self.assertEqual(self.staging_folders(), [])
+
+    def test_only_invalid_geometry_does_not_empty_the_layer(self):
+        before = existing_rows(2)
+        arcpy = FakeArcpy(rows=list(before), bad_geometries=2)
+        self.assertRaises(ps.GuardError, self.run_load, arcpy, [helpers.project([helpers.activity()] * 2)])
+        self.assertEqual(arcpy.rows, before)
+
+    def test_geometry_check_failure_leaves_the_target_untouched(self):
+        before = existing_rows(3)
+        arcpy = FakeArcpy(rows=list(before), fail_check_geometry=True)
+        self.assertRaises(RuntimeError, self.run_load, arcpy, [helpers.project([helpers.activity()] * 3)])
+        self.assertEqual(arcpy.rows, before)
+        self.assertNotIn("TruncateTable", arcpy.calls)
+        self.assertEqual(self.staging_folders(), [])
+
+    def test_non_ascii_append_error_still_reports_a_possibly_empty_layer(self):
+        arcpy = FakeArcpy(rows=existing_rows(3), fail_append=u"ERROR 999999: Brûlage dirigé – Unit 3")
+        try:
+            self.run_load(arcpy, [helpers.project([helpers.activity()] * 2)])
+            self.fail("expected LoadError")
+        except ps.LoadError as e:
+            message = str(e)  # raised UnicodeEncodeError on Python 2 before
+            self.assertIn("EMPTY", message)
+            self.assertIn("Br?lage", message)
+
+    def test_a_second_run_is_refused_while_one_is_running(self):
+        before = existing_rows(3)
+        arcpy = FakeArcpy(rows=list(before))
+        projects = [helpers.project([helpers.activity()] * 3)]
+        with ps.RunLock(self.tmp):
+            try:
+                self.run_load(arcpy, projects)
+                self.fail("expected LockError")
+            except ps.LockError as e:
+                self.assertIn(ps.LOCK_FILE, str(e))
+        self.assertEqual(arcpy.rows, before)
+        self.assertEqual(arcpy.calls, [])
+        self.run_load(arcpy, projects)  # the lock is released with the first run
+        self.assertEqual(len(arcpy.rows), 3)
+
+    def test_the_lock_is_released_when_a_run_fails(self):
+        projects = [helpers.project([helpers.activity()] * 2)]
+        self.assertRaises(ps.SyncError, self.run_load, FakeArcpy(rows=existing_rows(2), fail_truncate=True), projects)
+        self.run_load(FakeArcpy(), projects)
+
     def test_schema_mismatch_stops_before_calling_the_api(self):
         fields = [f for f in default_fields() if f.name != "FISCAL_YEAR"]
         client, opener, _ = http_client([])
@@ -232,16 +373,33 @@ class RunCheckTest(TempDirTestCase):
         arcpy = FakeArcpy(rows=list(before))
         summary = self.run_check(arcpy)
         self.assertEqual(summary.values["features"], 7)
-        self.assertEqual(arcpy.calls, ["CreateFileGDB", "CreateFeatureclass", "Delete"])
+        self.assertEqual(arcpy.calls, ["CreateFileGDB", "CreateFeatureclass", "CheckGeometry", "Delete"])
         self.assertEqual(arcpy.staging_inserts, 1)
         self.assertEqual(arcpy.rows, before)
-        self.assertEqual(os.listdir(self.tmp), [], "the check deletes its staging geodatabase")
+        self.assertEqual(self.staging_folders(), [], "the check deletes its staging geodatabase")
 
     def test_keeps_a_restore_copy_left_by_a_failed_load(self):
         kept = os.path.join(self.tmp, ps.STAGING_PREFIX + "20260101_000000_abcdef.gdb")
         os.makedirs(kept)
         self.run_check(FakeArcpy())
-        self.assertEqual(os.listdir(self.tmp), [os.path.basename(kept)])
+        self.assertEqual(self.staging_folders(), [os.path.basename(kept)])
+
+    def test_turns_log_history_off(self):
+        arcpy = FakeArcpy()
+        self.run_check(arcpy)
+        self.assertFalse(arcpy.log_history)
+
+    def test_refused_while_a_load_is_running(self):
+        with ps.RunLock(self.tmp):
+            self.assertRaises(ps.LockError, self.run_check, FakeArcpy())
+
+    def test_geometry_check_failure_fails_the_check_and_deletes_its_staging(self):
+        self.assertRaises(RuntimeError, self.run_check, FakeArcpy(fail_check_geometry=True))
+        self.assertEqual(self.staging_folders(), [])
+
+    def test_invalid_sample_geometry_fails_the_check_and_deletes_its_staging(self):
+        self.assertRaises(ps.SyncError, self.run_check, FakeArcpy(bad_geometries=1))
+        self.assertEqual(self.staging_folders(), [])
 
     def test_staging_failure_fails_the_check(self):
         arcpy = FakeArcpy(rows=existing_rows(2), fail_create_gdb=True)
