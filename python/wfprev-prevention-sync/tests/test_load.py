@@ -109,10 +109,10 @@ class DescribeTargetTest(unittest.TestCase):
 
 
 class RunLoadTest(TempDirTestCase):
-    def run_load(self, arcpy, projects, force=False, cfg=None):
+    def run_load(self, arcpy, projects, force=False, cfg=None, now_utc=NOW):
         client, _, _ = http_client(api_results(projects))
         summary = ps.RunSummary("load", "TEST")
-        ps.run_load(cfg or self.config(), summary, force=force, http=client, arcpy=arcpy, now_utc=NOW)
+        ps.run_load(cfg or self.config(), summary, force=force, http=client, arcpy=arcpy, now_utc=now_utc)
         return summary
 
     def test_stages_then_truncates_and_appends(self):
@@ -227,10 +227,30 @@ class RunLoadTest(TempDirTestCase):
         self.assertEqual(len(arcpy.rows), 10)
         self.assertNotIn("TruncateTable", arcpy.calls)
 
-    def test_april_first_drop_of_the_previous_year_is_allowed(self):
-        arcpy = FakeArcpy(rows=existing_rows(10, fiscal_year=2025) + existing_rows(2, fiscal_year=2026))
-        self.run_load(arcpy, [helpers.project([helpers.activity(), helpers.activity()])])
-        self.assertEqual(len(arcpy.rows), 2)
+    def fiscal_year_cutoff_target(self):
+        # The table as the last March load left it: 100 active FY2025 activities, 20 for FY2026.
+        return FakeArcpy(rows=existing_rows(100, fiscal_year=2025) + existing_rows(20, fiscal_year=2026))
+
+    def test_first_run_after_the_fiscal_year_cutoff_drops_the_previous_year(self):
+        # From April 1 the view stops returning last year's active activities. Both guard
+        # counts start at the new fiscal year, so losing 100 of 120 features is not a drop.
+        arcpy = self.fiscal_year_cutoff_target()
+        with CapturedLog() as log:
+            self.run_load(arcpy, [helpers.project([helpers.activity(fiscal_year=2026)] * 20)],
+                          now_utc=datetime.datetime(2026, 4, 1, 0, 30))
+        self.assertEqual(len(arcpy.rows), 20)
+        self.assertEqual([m for m in log.messages if "would drop" in m], [])
+
+    def test_same_drop_before_the_fiscal_year_cutoff_is_refused(self):
+        # The same load on March 31 still counts FY2025 as current, so it is a real drop.
+        arcpy = self.fiscal_year_cutoff_target()
+        try:
+            self.run_load(arcpy, [helpers.project([helpers.activity(fiscal_year=2026)] * 20)],
+                          now_utc=datetime.datetime(2026, 3, 31, 23, 30))
+            self.fail("expected GuardError")
+        except ps.GuardError as e:
+            self.assertIn("fiscal year 2025 onward would drop from 120 to 20", str(e))
+        self.assertEqual(len(arcpy.rows), 120)
 
     def test_force_overrides_the_guards(self):
         arcpy = FakeArcpy(rows=existing_rows(10))
