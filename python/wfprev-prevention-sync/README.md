@@ -161,7 +161,7 @@ SUMMARY result=OK env=PRD mode=load pages=2 projects=180 features=420 skipped=0 
 
 ## For developers
 
-- **Unit tests:** Tests use `unittest` and a fake `arcpy` ([tests/fake_arcpy.py](tests/fake_arcpy.py)) so they run without ArcGIS. CI runs them on Python 2.7 (matching ArcMap):
+- **Unit tests:** Tests use `unittest` and a fake `arcpy` ([tests/fake_arcpy.py](tests/fake_arcpy.py)) so they run without ArcGIS. No CI runs them, so run them on Python 2.7 (matching ArcMap) before every change you hand over:
 
   ```bash
   docker run --rm -v "$PWD:/w" -w /w/tests python:2.7 python -m unittest discover -s . -p "test_*.py"
