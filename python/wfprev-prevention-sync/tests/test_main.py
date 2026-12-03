@@ -77,6 +77,13 @@ class MainTest(unittest.TestCase):
         self.assertEqual(ps.main([]), ps.EXIT_FAILED)
         self.assertEqual(len(self.emails), 1)
 
+    def test_failed_append_says_the_layer_may_be_empty(self):
+        def fail(cfg, summary, force=False):
+            raise ps.LoadError("the target was truncated but Append failed")
+        ps.run_load = fail
+        self.assertEqual(ps.main([]), ps.EXIT_FAILED)
+        self.assertIn("layer may be EMPTY", self.emails[0])
+
     def test_config_error_exits_2(self):
         def fail(**kwargs):
             raise ps.ConfigError("no secret")

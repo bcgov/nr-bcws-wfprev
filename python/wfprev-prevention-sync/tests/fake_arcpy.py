@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """A small stand-in for arcpy, enough to test prevention_sync's load logic
-without ArcGIS. It enforces the rules the script relies on:
-- update and insert cursors only inside an edit session;
-- stopEditing(False) discards everything since startEditing.
-It does not project geometry; it records the spatial reference and the
-transformation each geometry was projected with."""
-import copy
+without ArcGIS. It models the target feature class, staging file geodatabases
+(as real folders, so the script's folder cleanup works), and the tools the
+script calls. Every tool call is recorded in `calls`, so tests can check the
+order. Failure switches simulate ArcGIS errors at each step. It does not
+project geometry: it records the spatial reference and transformation used."""
+import os
 import re
+import shutil
 
 
 class FakeField(object):
@@ -47,63 +48,83 @@ class _Describe(object):
     pass
 
 
+class _Result(object):
+    def __init__(self, value):
+        self.value = value
+
+    def getOutput(self, index):
+        return str(self.value)
+
+
 def default_fields():
     fields = [FakeField("OBJECTID", "OID"), FakeField("Shape", "Geometry")]
-    types = {
-        "PROJECT_GUID": ("Guid", 38), "PROJECT_NUMBER": ("Integer", None),
-        "PROJECT_TYPE_CODE": ("String", 10), "PROJECT_TYPE_DESC": ("String", 200),
-        "PRIMARY_OBJECTIVE_TYPE_CODE": ("String", 10), "PRIMARY_OBJECTIVE_TYPE_DESC": ("String", 200),
-        "SECONDARY_OBJECTIVE_TYPE_CODE": ("String", 10), "SECONDARY_OBJECTIVE_TYPE_DESC": ("String", 200),
-        "RESULTS_PROJECT_CODE": ("String", 25), "PROJECT_PLAN_FISCAL_GUID": ("Guid", 38),
-        "FISCAL_YEAR": ("SmallInteger", None), "PROJECT_FISCAL_NAME": ("String", 300),
-        "ACTIVITY_GUID": ("Guid", 38), "ACTIVITY_NAME": ("String", 4000),
-        "ACTIVITY_STATUS_CODE": ("String", 10), "ACTIVITY_STATUS_DESC": ("String", 200),
-        "ACTIVITY_START_DATE": ("Date", None), "ACTIVITY_END_DATE": ("Date", None),
-        "COMPLETED_AREA_HA": ("Double", None), "OUTSTANDING_OBLIGATIONS_IND": ("Integer", None),
-    }
-    for name, (type_, length) in types.items():
+    types = [
+        ("PROJECT_GUID", "Guid", 38), ("PROJECT_NUMBER", "Integer", None),
+        ("PROJECT_TYPE_CODE", "String", 10), ("PROJECT_TYPE_DESC", "String", 200),
+        ("PRIMARY_OBJECTIVE_TYPE_CODE", "String", 10), ("PRIMARY_OBJECTIVE_TYPE_DESC", "String", 200),
+        ("SECONDARY_OBJECTIVE_TYPE_CODE", "String", 10), ("SECONDARY_OBJECTIVE_TYPE_DESC", "String", 200),
+        ("RESULTS_PROJECT_CODE", "String", 25), ("PROJECT_PLAN_FISCAL_GUID", "Guid", 38),
+        ("FISCAL_YEAR", "SmallInteger", None), ("PROJECT_FISCAL_NAME", "String", 300),
+        ("ACTIVITY_GUID", "Guid", 38), ("ACTIVITY_NAME", "String", 4000),
+        ("ACTIVITY_STATUS_CODE", "String", 10), ("ACTIVITY_STATUS_DESC", "String", 200),
+        ("ACTIVITY_START_DATE", "Date", None), ("ACTIVITY_END_DATE", "Date", None),
+        ("COMPLETED_AREA_HA", "Double", None), ("OUTSTANDING_OBLIGATIONS_IND", "Integer", None),
+    ]
+    for name, type_, length in types:
         fields.append(FakeField(name, type_, length))
     fields.append(FakeField("Shape.STArea()", "Double"))
     fields.append(FakeField("Shape.STLength()", "Double"))
     return fields
 
 
+class _Table(object):
+    def __init__(self, fields, spatial_reference, shape_type="Polygon", versioned=False, rows=None):
+        self.fields = fields
+        self.spatial_reference = spatial_reference
+        self.shape_type = shape_type
+        self.versioned = versioned
+        self.rows = rows if rows is not None else []
+
+
 class FakeArcpy(object):
-    WORKSPACE = "Database Connections\\TEST.sde"
-    TARGET = WORKSPACE + "\\sde.FMLOADER.TEST_FC"
+    TARGET = "Database Connections\\TEST.sde\\sde.FMLOADER.TEST_FC"
 
     def __init__(self, rows=None, fields=None, versioned=False, shape_type="Polygon", wkid=3005,
-                 fail_on_insert=None):
-        self.rows = rows if rows is not None else []
-        self.fields = fields if fields is not None else default_fields()
-        self.versioned = versioned
-        self.shape_type = shape_type
-        self.wkid = wkid
-        self.fail_on_insert = fail_on_insert  # raise on the n-th insert (1-based)
-        self.editing = False
-        self.edit_calls = []
-        self.inserts = 0
+                 fail_on_staging_insert=None, fail_truncate=False, fail_append=False, append_drops=0):
+        self.tables = {self.TARGET: _Table(fields if fields is not None else default_fields(),
+                                           FakeSpatialReference(wkid), shape_type, versioned,
+                                           rows if rows is not None else [])}
+        self.gdbs = set()
+        self.calls = []
+        self.fail_on_staging_insert = fail_on_staging_insert  # raise on the n-th staging insert (1-based)
+        self.fail_truncate = fail_truncate
+        self.fail_append = fail_append
+        self.append_drops = append_drops  # rows Append silently loses
+        self.staging_inserts = 0
         self.da = _FakeDa(self)
 
-    # arcpy functions -------------------------------------------------------
+    @property
+    def rows(self):
+        return self.tables[self.TARGET].rows
+
+    # describing --------------------------------------------------------------
     def Exists(self, path):
-        return path in (self.TARGET, self.WORKSPACE)
+        return path in self.tables or path in self.gdbs
 
     def Describe(self, path):
         d = _Describe()
-        if path == self.WORKSPACE:
-            d.dataType = "Workspace"
-        elif path == self.TARGET:
-            d.dataType = "FeatureClass"
-            d.shapeType = self.shape_type
-            d.spatialReference = FakeSpatialReference(self.wkid)
-            d.isVersioned = self.versioned
-        else:
-            d.dataType = "Folder"
+        table = self.tables.get(path)
+        if table is None:
+            d.dataType = "Workspace" if path in self.gdbs else "Folder"
+            return d
+        d.dataType = "FeatureClass"
+        d.shapeType = table.shape_type
+        d.spatialReference = table.spatial_reference
+        d.isVersioned = table.versioned
         return d
 
     def ListFields(self, path):
-        return list(self.fields)
+        return list(self.tables[path].fields)
 
     def SpatialReference(self, code):
         return FakeSpatialReference(code)
@@ -115,17 +136,56 @@ class FakeArcpy(object):
     def AddFieldDelimiters(self, datasource, field):
         return field
 
+    def GetCount_management(self, path):
+        return _Result(len(self.tables[path].rows))
+
+    # tools -----------------------------------------------------------------
+    def CreateFileGDB_management(self, folder, name):
+        self.calls.append("CreateFileGDB")
+        path = os.path.join(folder, name)
+        os.makedirs(path)  # a real folder, so the script's cleanup can find it
+        self.gdbs.add(path)
+
+    def CreateFeatureclass_management(self, out_path, out_name, geometry_type, template, has_m, has_z,
+                                      spatial_reference):
+        self.calls.append("CreateFeatureclass")
+        assert out_path in self.gdbs, out_path
+        assert geometry_type == "POLYGON"
+        source = self.tables[template]
+        self.tables[os.path.join(out_path, out_name)] = _Table(list(source.fields), spatial_reference)
+
+    def TruncateTable_management(self, path):
+        self.calls.append("TruncateTable")
+        if self.tables[path].versioned:
+            raise RuntimeError("ERROR 000594: versioned data is not supported")
+        if self.fail_truncate:
+            raise RuntimeError("Cannot acquire a schema lock")
+        del self.tables[path].rows[:]
+
+    def Append_management(self, inputs, target, schema_type):
+        self.calls.append("Append")
+        assert schema_type == "NO_TEST"
+        if self.fail_append:
+            raise RuntimeError("ERROR 999999: simulated Append failure")
+        for source in inputs:
+            rows = self.tables[source].rows
+            self.tables[target].rows.extend(dict(r) for r in rows[:len(rows) - self.append_drops])
+
+    def Delete_management(self, path):
+        self.calls.append("Delete")
+        for table in [t for t in self.tables if t.startswith(path + os.sep)]:
+            del self.tables[table]
+        self.gdbs.discard(path)
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+
 
 class _FakeDa(object):
     def __init__(self, arcpy):
         self.arcpy = arcpy
 
-    def Editor(self, workspace):
-        assert workspace == FakeArcpy.WORKSPACE, workspace
-        return _FakeEditor(self.arcpy)
-
     def SearchCursor(self, path, fields, where_clause=None):
-        rows = self.arcpy.rows
+        rows = self.arcpy.tables[path].rows
         if where_clause:
             match = re.match(r"^(\w+) >= (\d+)$", where_clause)
             assert match, where_clause
@@ -133,39 +193,9 @@ class _FakeDa(object):
             rows = [r for r in rows if r.get(field) is not None and r[field] >= minimum]
         return _ListCursor([[r.get(f) for f in fields] for r in rows])
 
-    def UpdateCursor(self, path, fields, where_clause=None):
-        assert self.arcpy.editing, "UpdateCursor outside an edit session"
-        return _FakeUpdateCursor(self.arcpy)
-
     def InsertCursor(self, path, fields):
-        assert self.arcpy.editing, "InsertCursor outside an edit session"
-        return _FakeInsertCursor(self.arcpy, fields)
-
-
-class _FakeEditor(object):
-    def __init__(self, arcpy):
-        self.arcpy = arcpy
-        self.snapshot = None
-
-    def startEditing(self, with_undo=True, multiuser_mode=True):
-        self.arcpy.edit_calls.append(("startEditing", with_undo, multiuser_mode))
-        self.snapshot = copy.deepcopy(self.arcpy.rows)
-        self.arcpy.editing = True
-
-    def startOperation(self):
-        self.arcpy.edit_calls.append(("startOperation",))
-
-    def stopOperation(self):
-        self.arcpy.edit_calls.append(("stopOperation",))
-
-    def abortOperation(self):
-        self.arcpy.edit_calls.append(("abortOperation",))
-
-    def stopEditing(self, save_changes):
-        self.arcpy.edit_calls.append(("stopEditing", save_changes))
-        if not save_changes:
-            self.arcpy.rows[:] = self.snapshot
-        self.arcpy.editing = False
+        assert path != FakeArcpy.TARGET, "the target must only be loaded through Append"
+        return _FakeInsertCursor(self.arcpy, self.arcpy.tables[path], fields)
 
 
 class _ListCursor(object):
@@ -182,29 +212,10 @@ class _ListCursor(object):
         return iter(self._rows)
 
 
-class _FakeUpdateCursor(object):
-    def __init__(self, arcpy):
-        self.arcpy = arcpy
-        self._current = None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def __iter__(self):
-        for row in list(self.arcpy.rows):
-            self._current = row
-            yield [id(row)]
-
-    def deleteRow(self):
-        self.arcpy.rows.remove(self._current)
-
-
 class _FakeInsertCursor(object):
-    def __init__(self, arcpy, fields):
+    def __init__(self, arcpy, table, fields):
         self.arcpy = arcpy
+        self.table = table
         self.fields = fields
 
     def __enter__(self):
@@ -214,9 +225,8 @@ class _FakeInsertCursor(object):
         return False
 
     def insertRow(self, values):
-        self.arcpy.inserts += 1
-        if self.arcpy.fail_on_insert and self.arcpy.inserts == self.arcpy.fail_on_insert:
+        self.arcpy.staging_inserts += 1
+        if self.arcpy.fail_on_staging_insert and self.arcpy.staging_inserts == self.arcpy.fail_on_staging_insert:
             raise RuntimeError("simulated insert failure")
         assert len(values) == len(self.fields)
-        row = dict(zip(self.fields, values))
-        self.arcpy.rows.append(row)
+        self.table.rows.append(dict(zip(self.fields, values)))

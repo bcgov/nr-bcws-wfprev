@@ -10,10 +10,12 @@
 #   3. Fetches the whole layer from the WFPREV API
 #      (GET /spatial-export/changes?since=1970-01-01T00:00:00Z, paged).
 #   4. Checks the result is safe to load (not empty, no large unexplained drop).
-#   5. In ONE edit session: deletes every feature in the target and inserts the
-#      fetched ones, projected from WGS 84 (4326) to the target's spatial
-#      reference. Any error discards the edit session, so the layer is either
-#      fully replaced or left as it was.
+#   5. Writes every feature, projected from WGS 84 (4326) to the target's spatial
+#      reference, into a staging feature class in a temporary file geodatabase
+#      created from the target's schema.
+#   6. Truncates the target (TruncateTable) and appends the staging features
+#      (Append, NO_TEST), the same pattern as the other Wildfire GIS load jobs.
+#      Everything that can fail on bad data happens before the truncate.
 #
 # The layer holds ACTIVE activities in the current or a future fiscal year and
 # COMPLETED activities from any fiscal year (WFPREV view wfprev.project_activity_svw).
@@ -27,7 +29,9 @@
 #   python prevention_sync.py --target X    load feature class X instead (e.g. a file GDB)
 #   python prevention_sync.py --force       load even if a safety check fails
 #
-# Exit codes: 0 ok, 1 run failed (target unchanged), 2 configuration or schema problem.
+# Exit codes: 0 ok, 2 configuration or schema problem, 1 run failed. A failed run
+# leaves the target unchanged, except when the append fails after the truncate:
+# the email then says the layer may be empty and where the staging data is kept.
 #
 # Maintained in the WFPREV repository: python/wfprev-prevention-sync. See README.md.
 # ---------------------------------------------------------------------------
@@ -73,7 +77,7 @@ SDE_FEATURE_CLASS = "Database Connections\\<INT connection>.sde\\sde.FMLOADER.<F
 # ---------------------------------------------------------------------------
 
 # WebADE service client. The secret is read from this environment variable,
-# which must be set for the Windows account that runs the scheduled task.
+# which must be set for the account that runs the scheduled job.
 CLIENT_ID = "WFPREV-SPATIAL-JOB"
 CLIENT_SECRET_ENV_VAR = "WFPREV_SPATIAL_JOB_CLIENT_SECRET"
 
@@ -102,7 +106,12 @@ SMTP_HOST = "apps.smtp.gov.bc.ca"
 EMAIL_FROM = "HPRARC@gov.bc.ca"
 EMAIL_TO = "BCWILDFIREGEO@gov.bc.ca"   # comma-separated for several
 
-# Log files. None = log to the console only (Task Scheduler history).
+# Folder for the staging file geodatabase (prevention_sync_<timestamp>.gdb).
+# It is deleted after a successful run; leftovers are deleted at the start of the
+# next run. None = the temp folder of the account running the job.
+TEMP_DIR = None                    # e.g. "E:\\Temp\\PreventionSync"
+
+# Log files. None = log to the console only (wherever the scheduler keeps job output).
 LOG_DIR = None                     # e.g. "E:\\Logs\\PreventionSync"
 LOG_RETENTION_DAYS = 30
 
@@ -117,12 +126,12 @@ import gzip
 import io
 import json
 import logging
-import ntpath
 import os
 import re
 import smtplib
 import socket
 import sys
+import tempfile
 import time
 import uuid
 from collections import OrderedDict
@@ -217,6 +226,10 @@ class GuardError(SyncError):
     """A safety check stopped the load."""
 
 
+class LoadError(SyncError):
+    """The target was truncated but the append failed: the layer may be empty."""
+
+
 class _RetryableError(Exception):
     pass
 
@@ -231,8 +244,9 @@ class Config(object):
                  http_timeout=HTTP_TIMEOUT_SECONDS, http_retries=HTTP_RETRIES,
                  http_backoff=HTTP_RETRY_BACKOFF_SECONDS, proxy_url=PROXY_URL,
                  min_keep_ratio=MIN_KEEP_RATIO, send_email=SEND_EMAIL, smtp_host=SMTP_HOST,
-                 email_from=EMAIL_FROM, email_to=EMAIL_TO):
+                 email_from=EMAIL_FROM, email_to=EMAIL_TO, temp_dir=None):
         self.env_name = env_name
+        self.temp_dir = temp_dir or TEMP_DIR or tempfile.gettempdir()
         self.api_base_url = (api_base_url or "").rstrip("/")
         self.token_url = token_url
         self.target = target
@@ -660,28 +674,13 @@ def import_arcpy():
 
 
 class TargetInfo(object):
-    def __init__(self, path, workspace, field_types, field_lengths, actual_names, shape_type,
-                 spatial_reference, versioned):
+    def __init__(self, path, field_types, field_lengths, actual_names, shape_type, spatial_reference):
         self.path = path
-        self.workspace = workspace
         self.field_types = field_types
         self.field_lengths = field_lengths
         self.actual_names = actual_names
         self.shape_type = shape_type
         self.spatial_reference = spatial_reference
-        self.versioned = versioned
-
-
-def find_workspace(arcpy, dataset_path):
-    path = ntpath.dirname(dataset_path)
-    while path:
-        if getattr(arcpy.Describe(path), "dataType", None) == "Workspace":
-            return path
-        parent = ntpath.dirname(path)
-        if parent == path:
-            break
-        path = parent
-    raise ConfigError("could not find the workspace (.sde or .gdb) of %s" % dataset_path)
 
 
 def describe_target(arcpy, target):
@@ -709,6 +708,8 @@ def describe_target(arcpy, target):
     shape_type = getattr(desc, "shapeType", None)
     if shape_type != "Polygon":
         problems.append("target shape type is %s, expected Polygon" % shape_type)
+    if getattr(desc, "isVersioned", False):
+        problems.append("target is versioned; TruncateTable only works on non-versioned data")
     if problems:
         raise ConfigError("target %s does not match the layer: %s" % (target, "; ".join(problems)))
     spatial_reference = desc.spatialReference
@@ -716,12 +717,11 @@ def describe_target(arcpy, target):
         LOG.warning("Target spatial reference is %s (%s), expected %d",
                     getattr(spatial_reference, "name", "?"), getattr(spatial_reference, "factoryCode", "?"),
                     EXPECTED_WKID)
-    return TargetInfo(target, find_workspace(arcpy, target), field_types, field_lengths, actual_names,
-                      shape_type, spatial_reference, bool(getattr(desc, "isVersioned", False)))
+    return TargetInfo(target, field_types, field_lengths, actual_names, shape_type, spatial_reference)
 
 
 def count_rows_from_fiscal_year(arcpy, info, fiscal_year):
-    field = arcpy.AddFieldDelimiters(info.workspace, info.actual_names[FISCAL_YEAR_FIELD])
+    field = arcpy.AddFieldDelimiters(info.path, info.actual_names[FISCAL_YEAR_FIELD])
     count = 0
     with arcpy.da.SearchCursor(info.path, [info.actual_names[FISCAL_YEAR_FIELD]],
                                where_clause="%s >= %d" % (field, fiscal_year)) as cursor:
@@ -730,12 +730,8 @@ def count_rows_from_fiscal_year(arcpy, info, fiscal_year):
     return count
 
 
-def count_all_rows(arcpy, info):
-    count = 0
-    with arcpy.da.SearchCursor(info.path, ["OID@"]) as cursor:
-        for _ in cursor:
-            count += 1
-    return count
+def count_rows(arcpy, path):
+    return int(arcpy.GetCount_management(path).getOutput(0))
 
 
 def to_target_geometry(arcpy, esri_json, spatial_reference, transformation):
@@ -745,39 +741,62 @@ def to_target_geometry(arcpy, esri_json, spatial_reference, transformation):
     return geometry.projectAs(spatial_reference)
 
 
-def replace_features(arcpy, info, rows, transformation):
-    """Deletes every feature in the target and inserts rows, in one edit session.
-    Any error discards the session, leaving the target unchanged.
-    Returns (deleted, inserted)."""
+STAGING_PREFIX = "prevention_sync_"
+STAGING_FC = "staging"
+
+
+def delete_old_staging(arcpy, temp_dir):
+    """Deletes staging geodatabases left by earlier runs (a run cannot always
+    delete its own while arcpy still holds a lock on it)."""
+    if not os.path.isdir(temp_dir):
+        return
+    for name in sorted(os.listdir(temp_dir)):
+        if name.startswith(STAGING_PREFIX) and name.endswith(".gdb"):
+            path = os.path.join(temp_dir, name)
+            try:
+                arcpy.Delete_management(path)
+            except Exception as e:
+                LOG.warning("Could not delete old staging geodatabase %s: %s", path, e)
+
+
+def build_staging(arcpy, info, rows, temp_dir, transformation):
+    """Writes rows into a new staging feature class (a file geodatabase created
+    from the target's schema, in the target's spatial reference). Bad values or
+    geometry fail here, before the target is touched. Returns (gdb, staging)."""
+    if not os.path.isdir(temp_dir):
+        os.makedirs(temp_dir)
+    gdb_name = "%s%s.gdb" % (STAGING_PREFIX, time.strftime("%Y%m%d_%H%M%S"))
+    gdb = os.path.join(temp_dir, gdb_name)
+    arcpy.CreateFileGDB_management(temp_dir, gdb_name)
+    arcpy.CreateFeatureclass_management(gdb, STAGING_FC, "POLYGON", info.path, "DISABLED", "DISABLED",
+                                        info.spatial_reference)
+    staging = os.path.join(gdb, STAGING_FC)
     field_list = [info.actual_names[name] for name in FIELD_NAMES] + ["SHAPE@"]
-    editor = arcpy.da.Editor(info.workspace)
-    editor.startEditing(False, info.versioned)
-    saved = False
+    with arcpy.da.InsertCursor(staging, field_list) as cursor:
+        for row in rows:
+            geometry = to_target_geometry(arcpy, row[GEOMETRY_KEY], info.spatial_reference, transformation)
+            cursor.insertRow([row[name] for name in FIELD_NAMES] + [geometry])
+    staged = count_rows(arcpy, staging)
+    if staged != len(rows):
+        raise SyncError("staging holds %d feature(s), expected %d" % (staged, len(rows)))
+    return gdb, staging
+
+
+def truncate_and_append(arcpy, info, staging, expected):
+    """TruncateTable + Append(NO_TEST), as in the other Wildfire GIS load jobs.
+    Returns the number of features in the target afterwards."""
     try:
-        editor.startOperation()
-        deleted = 0
-        with arcpy.da.UpdateCursor(info.path, ["OID@"]) as cursor:
-            for _ in cursor:
-                cursor.deleteRow()
-                deleted += 1
-        inserted = 0
-        with arcpy.da.InsertCursor(info.path, field_list) as cursor:
-            for row in rows:
-                geometry = to_target_geometry(arcpy, row[GEOMETRY_KEY], info.spatial_reference, transformation)
-                cursor.insertRow([row[name] for name in FIELD_NAMES] + [geometry])
-                inserted += 1
-        editor.stopOperation()
-        editor.stopEditing(True)
-        saved = True
-        return deleted, inserted
-    finally:
-        if not saved:
-            LOG.error("Discarding the edit session; the target is unchanged")
-            for step in (editor.abortOperation, lambda: editor.stopEditing(False)):
-                try:
-                    step()
-                except Exception as e:  # keep the original error
-                    LOG.warning("While discarding the edit session: %s", e)
+        arcpy.TruncateTable_management(info.path)
+    except Exception as e:
+        raise SyncError("TruncateTable failed, so the target is unchanged: %s" % e)
+    try:
+        arcpy.Append_management([staging], info.path, "NO_TEST")
+        loaded = count_rows(arcpy, info.path)
+    except Exception as e:
+        raise LoadError("the target was truncated but Append failed: %s" % e)
+    if loaded != expected:
+        raise LoadError("the target holds %d feature(s) after Append, expected %d" % (loaded, expected))
+    return loaded
 
 
 # ---------------------------------------------------------------------------
@@ -824,7 +843,8 @@ def run_load(cfg, summary, force=False, http=None, arcpy=None, now_utc=None):
     now_utc = now_utc or datetime.datetime.utcnow()
 
     info = describe_target(arcpy, cfg.target)
-    LOG.info("Target %s (versioned=%s)", info.path, info.versioned)
+    LOG.info("Target %s", info.path)
+    delete_old_staging(arcpy, cfg.temp_dir)
 
     rows = fetch_rows(cfg, http, summary)
     truncated = apply_text_lengths(rows, info.field_lengths)
@@ -835,10 +855,23 @@ def run_load(cfg, summary, force=False, http=None, arcpy=None, now_utc=None):
     for warning in check_guards(rows, existing_current, fiscal_year, cfg.min_keep_ratio, force):
         LOG.warning(warning)
 
-    LOG.info("Replacing the target's features (transformation=%s)", cfg.transformation)
-    deleted, inserted = replace_features(arcpy, info, rows, cfg.transformation)
-    summary.set(("deleted", deleted), ("inserted", inserted))
-    LOG.info("Deleted %d and inserted %d feature(s)", deleted, inserted)
+    LOG.info("Writing %d feature(s) to staging in %s (transformation=%s)", len(rows), cfg.temp_dir, cfg.transformation)
+    gdb, staging = build_staging(arcpy, info, rows, cfg.temp_dir, cfg.transformation)
+
+    existing = count_rows(arcpy, info.path)
+    LOG.info("Truncating the target (%d feature(s)) and appending %d", existing, len(rows))
+    try:
+        loaded = truncate_and_append(arcpy, info, staging, len(rows))
+    except LoadError as e:
+        # Keep the staging data: appending it restores the layer by hand.
+        raise LoadError("%s. The layer may be EMPTY until the next successful run. "
+                        "The staging data is kept at %s" % (e, staging))
+    summary.set(("deleted", existing), ("inserted", loaded))
+    LOG.info("Deleted %d and inserted %d feature(s)", existing, loaded)
+    try:
+        arcpy.Delete_management(gdb)
+    except Exception as e:
+        LOG.info("Staging geodatabase %s will be deleted on the next run (%s)", gdb, e)
 
 
 def run_dry_run(cfg, summary, output_path, http=None):
@@ -876,22 +909,26 @@ def run_check(cfg, summary, arcpy=None, now_utc=None):
     now_utc = now_utc or datetime.datetime.utcnow()
     info = describe_target(arcpy, cfg.target)
     fiscal_year = current_fiscal_year(now_utc)
-    total = count_all_rows(arcpy, info)
+    total = count_rows(arcpy, info.path)
     current = count_rows_from_fiscal_year(arcpy, info, fiscal_year)
     LOG.info("Target: %s", info.path)
-    LOG.info("Workspace: %s", info.workspace)
     LOG.info("Fields: all %d mapped fields present with compatible types", len(FIELD_NAMES))
     LOG.info("Text field lengths: %s", ", ".join("%s=%s" % kv for kv in sorted(info.field_lengths.items())))
-    LOG.info("Versioned: %s", info.versioned)
+    LOG.info("Versioned: no (TruncateTable can be used)")
     LOG.info("Spatial reference: %s (%s)", getattr(info.spatial_reference, "name", "?"),
              getattr(info.spatial_reference, "factoryCode", "?"))
     LOG.info("Features: %d total, %d for fiscal year %d onward", total, current, fiscal_year)
+    if not os.path.isdir(cfg.temp_dir):
+        os.makedirs(cfg.temp_dir)
+    probe = tempfile.NamedTemporaryFile(dir=cfg.temp_dir, prefix=STAGING_PREFIX + "check_")
+    probe.close()
+    LOG.info("Staging folder %s is writable", cfg.temp_dir)
     sample = geojson_to_esri_json({"type": "Polygon", "coordinates": [[
         [-123.37, 48.42], [-123.36, 48.42], [-123.36, 48.43], [-123.37, 48.43], [-123.37, 48.42]]]})
     projected = to_target_geometry(arcpy, sample, info.spatial_reference, cfg.transformation)
     point = projected.firstPoint
     LOG.info("Sample point (-123.37, 48.42) projected with %s: (%.2f, %.2f)", cfg.transformation, point.X, point.Y)
-    summary.set(("features", total), ("versioned", info.versioned))
+    summary.set(("features", total))
 
 
 # ---------------------------------------------------------------------------
@@ -1004,7 +1041,10 @@ def main(argv=None):
         if mode == "load" and cfg is not None:
             body = "%s\n\n%s\n\nHost: %s\nLog: %s\n" % (e, summary.line("FAILED"), socket.gethostname(),
                                                         log_path or "console only (LOG_DIR not set)")
-            send_failure_email(cfg, "WFPREV prevention layer load FAILED (%s)" % ENV_NAME, body)
+            subject = "WFPREV prevention layer load FAILED (%s)" % ENV_NAME
+            if isinstance(e, LoadError):
+                subject += ": layer may be EMPTY"
+            send_failure_email(cfg, subject, body)
         return exit_code
 
 
