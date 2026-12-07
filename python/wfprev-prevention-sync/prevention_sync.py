@@ -719,7 +719,7 @@ def import_arcpy():
 
 def disable_log_history(arcpy):
     """Stops arcpy recording every tool run in the target's metadata and in the
-    account's geoprocessing history files. At one load every 15 minutes both
+    account's geoprocessing history files. Over years of scheduled loads both
     would grow without limit. The other Wildfire GIS load jobs do the same
     (arcpy.gp.logHistory = False)."""
     if hasattr(arcpy, "SetLogHistory"):

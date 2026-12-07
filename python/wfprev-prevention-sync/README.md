@@ -55,7 +55,7 @@ The layer comes from the WFPREV view `wfprev.project_activity_svw`:
 ### Concurrency & ArcMap settings
 
 - **Single-instance lock:** Both normal loads and `--check` acquire an OS-level lock on `TEMP_DIR\prevention_sync.lock`. A second overlapping run exits immediately with code `1` without touching the SDE. The OS releases the lock automatically when the process exits or is killed, so crashes never leave a stale lock.
-- **Geoprocessing history disabled:** Calls `arcpy.SetLogHistory(False)` (falling back to `arcpy.gp.logHistory = False`) on every run so 15-minute runs do not bloat SDE feature class metadata or the account's history folder.
+- **Geoprocessing history disabled:** Calls `arcpy.SetLogHistory(False)` (falling back to `arcpy.gp.logHistory = False`) on every run so repeated scheduled runs do not bloat SDE feature class metadata or the account's history folder.
 
 ---
 
@@ -108,7 +108,7 @@ Configure the job in the GIS job server's task scheduler the same way as the oth
 
 - **Command:** ArcMap's Python running `prevention_sync.py`, with working directory set to the script's folder.
 - **Run account:** Must have `WFPREV_SPATIAL_JOB_CLIENT_SECRET`, access to the `.sde` connection file, write access to `TEMP_DIR` (and `LOG_DIR` if set), and run whether or not a user is logged on.
-- **Schedule:** Every **15 minutes**.
+- **Schedule:** Every **few hours**, or **once a day**. The layer does not need to be more current than that; pick the times that suit the job server.
 - **Overlap policy:** **Do not start a new instance** if a previous run is still active. (The script's own lock also prevents overlaps, but failing on the lock sends an alert email, so letting the scheduler skip is quieter.)
 - **Execution time limit:** **1 hour** (normal runs take seconds).
 
@@ -120,7 +120,7 @@ Configure the job in the GIS job server's task scheduler the same way as the oth
 |---|---|---|---|
 | `0` | Success | Updated | None. |
 | `1` | Run failed (API/network error, safety guard, staging/`AsShape` error, `TruncateTable` lock, or another run already active) | **Unchanged** | Check the email or log. Transient issues clear on the next run. If you see `"AsShape did not keep the WGS 84 spatial reference"`, contact the WFPREV team. |
-| `1` *(subject ends `layer may be EMPTY`)* | `Append` failed after `TruncateTable` | **May be empty** | The next scheduled run will reload it automatically. To restore sooner, manually append the staging feature class named in the email, or re-run the script by hand. |
+| `1` *(subject ends `layer may be EMPTY`)* | `Append` failed after `TruncateTable` | **May be empty** | The next scheduled run will reload it automatically, but that may be hours away. To restore sooner, manually append the staging feature class named in the email, or re-run the script by hand. |
 | `2` | Configuration or schema mismatch (missing secret, leftover placeholder, or target fields/versioning mismatch) | **Unchanged** | Fix the configuration or target schema, then re-run `--check`. |
 
 ### Summary line
