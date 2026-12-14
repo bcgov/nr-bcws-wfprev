@@ -70,6 +70,25 @@
   font-family: var(--wf-font-family-main) !important;
 }
 
+:host ::ng-deep .smk-map-frame .smk-overlay .smk-status {
+  top: auto;
+  flex-direction: row;
+  align-items: flex-end;
+  gap: 16px;
+
+  .smk-coordinate {
+    order: 1;
+    margin-top: 0;
+    white-space: nowrap;
+  }
+
+  .smk-scale {
+    order: 2;
+    margin-top: 0;
+    white-space: nowrap;
+  }
+}
+
 :host ::ng-deep .smk-panel .smk-display-layer .smk-item[title^="id: IdentifyListTool--"] {
   display: none !important;
 }
