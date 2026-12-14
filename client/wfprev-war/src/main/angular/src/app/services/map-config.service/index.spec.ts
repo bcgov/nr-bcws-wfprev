@@ -105,6 +105,7 @@ describe('mapConfigBase', () => {
       enabled: true,
       showFactor: true,
       showBar: true,
+      showZoom: true,
       order: 1,
     }));
     expect(tools).toContain(jasmine.objectContaining({
