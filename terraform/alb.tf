@@ -30,6 +30,7 @@ resource "aws_lb" "wfprev_main" {
 
   tags = {
     Environment = "${var.TARGET_ENV}"
+    Public = "True"
   }
 
   access_logs {
@@ -77,7 +78,7 @@ resource "aws_lb_listener" "wfprev_main_https" {
 /// LISTENER RULES////
 
 resource "aws_lb_listener_rule" "wfprev-api" {
-  listener_arn = aws_lb_listener.wfprev_main.arn
+  listener_arn = aws_lb_listener.wfprev_main_https.arn
 
   action {
     type = "forward"
@@ -86,7 +87,7 @@ resource "aws_lb_listener_rule" "wfprev-api" {
 
   condition {
     path_pattern  {
-      values = ["/${module.api_gateway.stage.name}", "/${module.api_gateway.stage.name}/*"]
+      values = ["/wfprev-api", "/wfprev-api/*"]
     }
   }
 }
@@ -114,7 +115,7 @@ resource "aws_alb_target_group" "wfprev_api" {
     protocol            = "HTTP"
     matcher             = "200"
     timeout             = "5"
-    path                = "/${module.api_gateway.stage.name}/actuator/health"
+    path                = "/wfprev-api/actuator/health"
     unhealthy_threshold = "2"
   }
 }
