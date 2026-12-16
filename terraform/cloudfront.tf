@@ -20,7 +20,7 @@ resource "aws_cloudfront_distribution" "wfprev_app_distribution" {
   }
 
   origin {
-    domain_name = trimprefix(module.api_gateway.api_endpoint, "https://")
+    domain_name = aws_lb.wfprev_main.dns_name
     origin_id = "wfprev-api-origin"
 
     custom_origin_config {
@@ -69,7 +69,7 @@ resource "aws_cloudfront_distribution" "wfprev_app_distribution" {
 
 
     ordered_cache_behavior {
-    path_pattern     = "/${module.api_gateway.stage.name}*"
+    path_pattern     = "${var.WFPREV_API_ENDPOINT}*"
     allowed_methods = [
       "DELETE",
       "GET",
