@@ -87,7 +87,7 @@ resource "aws_lb_listener_rule" "wfprev-api" {
 
   condition {
     path_pattern  {
-      values = ["/wfprev-api", "/wfprev-api/*"]
+      values = ["${var.WFPREV_API_ENDPOINT}", "${var.WFPREV_API_ENDPOINT}/*"]
     }
   }
 }
@@ -115,7 +115,7 @@ resource "aws_alb_target_group" "wfprev_api" {
     protocol            = "HTTP"
     matcher             = "200"
     timeout             = "5"
-    path                = "/wfprev-api/actuator/health"
+    path                = "${var.WFPREV_API_ENDPOINT}/actuator/health"
     unhealthy_threshold = "2"
   }
 }

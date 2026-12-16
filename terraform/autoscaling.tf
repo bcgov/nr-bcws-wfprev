@@ -2,7 +2,7 @@ resource "aws_appautoscaling_target" "wfprev_target" {
    service_namespace  = "ecs"
    resource_id        = "service/${aws_ecs_cluster.wfprev_main.name}/${aws_ecs_service.wfprev_server.name}"
    scalable_dimension = "ecs:service:DesiredCount"
-   min_capacity       = 1
+   min_capacity       = 2
    max_capacity       = var.WFPREV_MAX_SCALING_CAPACITY
 }
 

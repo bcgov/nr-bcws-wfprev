@@ -69,7 +69,7 @@ resource "aws_cloudfront_distribution" "wfprev_app_distribution" {
 
 
     ordered_cache_behavior {
-    path_pattern     = "/wfprev-api*"
+    path_pattern     = "${var.WFPREV_API_ENDPOINT}*"
     allowed_methods = [
       "DELETE",
       "GET",
