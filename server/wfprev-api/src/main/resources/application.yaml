@@ -16,14 +16,14 @@ spring:
       testOnBorrow: true
       validationQuery: SELECT 1
   jpa:
-    show-sql: true
+    show-sql: false
     properties:
       hibernate:
         enable_lazy_load_no_trans: true
         dialect: org.hibernate.dialect.PostgreSQLDialect
         bytecode:
           provider: bytebuddy
-        show_sql: true
+        show_sql: false
         format_sql: false
   lambda:
     gdbExtractorFunctionName: ${WFPREV_GDB_FUNCTION_NAME}
