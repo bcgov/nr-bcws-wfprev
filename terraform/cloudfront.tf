@@ -20,7 +20,7 @@ resource "aws_cloudfront_distribution" "wfprev_app_distribution" {
   }
 
   origin {
-    domain_name = aws_lb.wfprev_main.dns_name
+    domain_name = "${var.ALB_NAME}.${var.TFC_PROJECT}-${var.NAMESPACE_ENV}.stratus.cloud.gov.bc.ca"
     origin_id = "wfprev-api-origin"
 
     custom_origin_config {
