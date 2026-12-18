@@ -82,7 +82,7 @@ public class SecurityConfig {
         http
                 .authorizeHttpRequests(auth -> auth
                 .requestMatchers(AntPathRequestMatcher.antMatcher(HttpMethod.OPTIONS, "/**")).permitAll()
-                .requestMatchers(AntPathRequestMatcher.antMatcher("/actuator/health")).permitAll()
+                .requestMatchers(AntPathRequestMatcher.antMatcher("/actuator/health/**")).permitAll()
                 .requestMatchers(AntPathRequestMatcher.antMatcher("/check/checkToken")).permitAll()
                 .requestMatchers(AntPathRequestMatcher.antMatcher("/v3/api-docs/**"), 
                                  AntPathRequestMatcher.antMatcher("/swagger-ui/**"), 

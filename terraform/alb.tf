@@ -115,7 +115,7 @@ resource "aws_alb_target_group" "wfprev_api" {
     protocol            = "HTTP"
     matcher             = "200"
     timeout             = "5"
-    path                = "${var.WFPREV_API_ENDPOINT}/actuator/health"
+    path                = "${var.WFPREV_API_ENDPOINT}/actuator/health/liveness"
     unhealthy_threshold = "2"
   }
 }
