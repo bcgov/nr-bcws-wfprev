@@ -6,15 +6,13 @@ spring:
     url: ${WFPREV_DATASOURCE_URL}
     username: ${WFPREV_DATASOURCE_USERNAME}
     password: ${WFPREV_DATASOURCE_PASSWORD}
-    tomcat:
-      initial-size: 15
-      max-wait: 20000
-      max-active: 50
-      max-idle: 15
-      min-idle: 8
-      testWhileIdle: true
-      testOnBorrow: true
-      validationQuery: SELECT 1
+    hikari:
+      connection-timeout: 10000
+      leak-detection-threshold: 60000
+      # Maximum connections for RDS defaults to LEAST({DBInstanceClassMemory/9531392},5000)
+      # Therefore, maximum-pool-size should be no larger than that value divided by max API instances
+      maximum-pool-size: 100
+      minimum-idle: 8
   jpa:
     show-sql: true
     properties:
@@ -60,6 +58,8 @@ management:
   endpoint:
     health:
       show-details: always
+      probes:
+        enabled: true
       group:
         custom:
           include: diskSpace,ping
